@@ -1,0 +1,1440 @@
+// What this package claims, checked against published colours, against the arithmetic of the
+// standards worked out here, against profiles damaged in every place, and against other programs.
+//
+// **The published colours are the CSS working group's.** The tests of CSS Color 4 in
+// github.com/web-platform-tests/wpt (`css/css-color`) state Display P3 and Adobe RGB colours and the
+// sRGB colour each one is; the file is named beside each. Browsers with other colour engines are held
+// to the same numbers.
+//
+// **`sips` is the independent program**: it converts with macOS's ColorSync, which shares nothing with
+// Little CMS. ImageMagick uses Little CMS too, so what it checks is the flags this package passes.
+// Both are skipped, not failed, where they are not installed, as are the profiles macOS ships.
+
+module sh.sysl.lcms2
+@tests
+
+import sh.sysl.lcms2.c
+import sysl.harness.*
+import sysl.testing.skip
+import sysl.buf.{Buf, buf}
+import sysl.fs.{read_bytes, write_bytes, remove_dir_all, exists, make_temp_dir}
+import sysl.process.{run, Status}
+
+// The handler the whole process shares, which this package must never reach.
+extern "cmsSetLogErrorHandler" set_global_log_error_handler(
+        handler: *extern(*c.Context, u32, *const u8) -> unit)
+
+// -- Fixtures ----------------------------------------------------------------------------------------
+
+private display_p3() -> &Profile = rgb_profile(D65, P3_PRIMARIES, Srgb, "Display P3").unwrap()
+
+private adobe_rgb() -> &Profile =
+    rgb_profile(D65, ADOBE_RGB_PRIMARIES, Gamma(563.0 / 256.0)).unwrap()
+
+private web() -> &Profile = srgb().unwrap()
+
+private wide(v: f64) -> u16 = u16((v * 65535.0).round())
+
+private near(got: []const u16, want: [3]f64, by: f64, what: string)
+    for k in 0..<3
+        val off = (f64(got[k]) - want[k] * 65535.0).abs()
+
+        assert(off <= by, f"$what: channel $k%d is $off off")
+end near
+
+// Bytes with no pattern to them.
+private noise(n: usize) -> []u8
+    var out: []u8 = [0; n]
+    var s = 0x2545F491u32
+
+    for i in 0..<n
+        s = s ^ (s << 13)
+        s = s ^ (s >> 17)
+        s = s ^ (s << 5)
+        out[i] = u8(s & 255)
+
+    out
+end noise
+
+private noise16(n: usize) -> []u16
+    val b = noise(n * 2)
+    var out: []u16 = [0; n]
+
+    for i in 0..<n
+        out[i] = u16(b[i * 2]) * 256 + u16(b[i * 2 + 1])
+
+    out
+end noise16
+
+// The error's name, for the tests that only ask which.
+private name_of(e: Error) -> string = e match
+    NotProfile -> "NotProfile"
+    Truncated(_, _) -> "Truncated"
+    Corrupt(_) -> "Corrupt"
+    Mismatch(_, _) -> "Mismatch"
+    Unsuited(_) -> "Unsuited"
+    NoConversion(_) -> "NoConversion"
+    PartialPixel(_, _) -> "PartialPixel"
+    Length(_, _) -> "Length"
+    Depth(_) -> "Depth"
+    Layouts(_, _) -> "Layouts"
+    Overlap -> "Overlap"
+    Setting(_) -> "Setting"
+    NoMemory -> "NoMemory"
+    Failed(_) -> "Failed"
+
+private put32(out: *Buf[u8], v: u32)
+    for shift in [24u32, 16, 8, 0]
+        out.push(u8((v >> shift) & 255))
+
+private put_tag(out: *Buf[u8], name: string)
+    for b in name.bytes
+        out.push(b)
+
+private set32(out: []u8, at: usize, v: u32)
+    for i in 0u32..<4
+        out[at + usize(i)] = u8((v >> (24 - 8 * i)) & 255)
+
+// An 8-bit lookup-table tag with two points an axis, its curves straight.
+private lookup(inputs: usize, outputs: usize, nodes: []const u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    put_tag(&out, "mft1")
+    put32(&out, 0)
+    out.push(u8(inputs))
+    out.push(u8(outputs))
+    out.push(2)
+    out.push(0)
+
+    for i in 0..<9
+        put32(&out, if i % 4 == 0 then 0x10000 else 0)
+
+    for _ in 0..<inputs
+        for v in 0u32..<256
+            out.push(u8(v))
+
+    for b in nodes
+        out.push(b)
+
+    for _ in 0..<outputs
+        for v in 0u32..<256
+            out.push(u8(v))
+
+    out
+end lookup
+
+// What the sixteen full-or-nothing mixtures of four inks look like, as Lab in bytes: `L * 2.55`, then
+// `a` and `b` plus 128. `black` is the lightness of the black ink, 0 to 255.
+private inks(black: u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    val mixtures: [8][3]u8 = [
+        [255, 128, 128], [230, 123, 213],     // paper, yellow
+        [128, 198, 128], [138, 209, 198],     // magenta, magenta and yellow
+        [153, 98, 83], [153, 68, 178],        // cyan, cyan and yellow
+        [77, 168, 48], [64, 128, 128]]        // cyan and magenta, all three
+
+    for lab in mixtures
+        for b in lab
+            out.push(b)
+
+        for b in [black, 128, 128]
+            out.push(b)
+
+    out
+end inks
+
+// A printer's profile made here, byte by byte, so that its colours are known without asking anybody.
+//
+// Its black ink is lightness 20 for `Perceptual`, 40 for `RelativeColorimetric` and 60 for
+// `Saturation`, and its paper reflects four fifths of the light. Going the other way it prints every
+// colour in black ink alone, as much of it as the colour is dark. `both_ways` false leaves that out.
+private printer(both_ways: bool = true) -> []u8
+    var tags: Buf[(string, Buf[u8])] = buf()
+    var paper: Buf[u8] = buf()
+
+    put_tag(&paper, "XYZ ")
+    put32(&paper, 0)
+
+    for v in [0.9642, 1.0, 0.8249]
+        put32(&paper, u32((v * 0.8 * 65536.0).round()))
+
+    tags.push(("wtpt", paper))
+    tags.push(("A2B0", lookup(4, 3, inks(51).view())))
+    tags.push(("A2B1", lookup(4, 3, inks(102).view())))
+    tags.push(("A2B2", lookup(4, 3, inks(153).view())))
+
+    if both_ways
+        var plates: Buf[u8] = buf()
+
+        for node in 0..<8
+            for b in [0u8, 0, 0, if node < 4 then 255 else 0]
+                plates.push(b)
+
+        tags.push(("B2A0", lookup(3, 4, plates.view())))
+
+    var out: Buf[u8] = buf()
+
+    put32(&out, 0)
+    put_tag(&out, "test")
+    put32(&out, 0x02400000)
+    put_tag(&out, "prtrCMYKLab ")
+
+    for b in [0x07u8, 0xEA, 0, 6, 0, 15, 0, 12, 0, 30, 0, 45]
+        out.push(b)
+
+    put_tag(&out, "acsp")
+
+    while out.len() < 128
+        out.push(0)
+
+    put32(&out, u32(tags.len()))
+
+    var at = 132 + 12 * tags.len()
+
+    for (name, body) in tags
+        put_tag(&out, name)
+        put32(&out, u32(at))
+        put32(&out, u32(body.len()))
+        at += (body.len() + 3) / 4 * 4
+
+    for (_, body) in tags
+        for b in body
+            out.push(b)
+
+        while out.len() % 4 != 0
+            out.push(0)
+
+    var bytes: []u8 = [0; out.len()]
+
+    for i in 0..<bytes.len
+        bytes[i] = out[i]
+
+    set32(bytes, 0, u32(bytes.len))
+
+    bytes
+end printer
+
+private press() -> &Profile = open(printer()).unwrap()
+
+// sRGB labelled as following version 2 of the specification. Little CMS always compensates for the
+// black point on the way into a version 4 profile when the intent is `Perceptual` or `Saturation`.
+private old_web() -> &Profile
+    val bytes = web().to_bytes().unwrap()
+
+    bytes[8] = 2
+    bytes[9] = 0x40
+
+    open(bytes).unwrap()
+end old_web
+
+private copied(b: []const u8) -> []u8
+    var out: []u8 = [0; b.len]
+
+    for i in 0..<b.len
+        out[i] = b[i]
+
+    out
+end copied
+
+private system_profile(name: string) -> &Profile
+    val file = f"/System/Library/ColorSync/Profiles/$name"
+
+    if !exists(file) then skip(f"$name is not on this machine")
+
+    open(read_bytes(file).unwrap()).unwrap()
+end system_profile
+
+// -- Published colours -------------------------------------------------------------------------------
+
+@test("Display P3 and Adobe RGB colours become the sRGB colours CSS Color 4's tests say they are")
+published_to_srgb()
+    val from_p3 = transform(display_p3(), Rgb16, web(), Rgb8).unwrap()
+    val from_adobe = transform(adobe_rgb(), Rgb16, web(), Rgb8).unwrap()
+
+    for (file, r, g, b, want) in [
+            ("predefined-005", 0.26374, 0.59085, 0.16434, [0u8, 153, 0]),
+            ("display-p3-001", 0.21604, 0.49418, 0.13151, [0, 128, 0]),
+            ("display-p3-002", 0.0, 0.0, 0.0, [0, 0, 0]),
+            ("display-p3-003", 1.0, 1.0, 1.0, [255, 255, 255]),
+            ("display-p3-005", 1.0, 1.0, 0.330897, [255, 255, 0]),
+            ("display-p3-006", 0.465377, 0.532768, 0.317713, [114, 137, 73])]
+        var got: [3]u8 = [7, 7, 7]
+        val px: [3]u16 = [wide(r), wide(g), wide(b)]
+
+        from_p3.apply(px[..], got[..]).unwrap()
+        assert_slice_eq(got[..], want[..], file)
+
+    for (file, r, g, b, want) in [
+            ("predefined-007", 0.33582, 0.59441, 0.13934, [0u8, 153, 0]),
+            ("a98rgb-001", 0.281363, 0.498012, 0.116746, [0, 128, 0]),
+            ("a98rgb-002", 0.0, 0.0, 0.0, [0, 0, 0]),
+            ("a98rgb-003", 1.0, 1.0, 1.0, [255, 255, 255])]
+        var got: [3]u8 = [7, 7, 7]
+        val px: [3]u16 = [wide(r), wide(g), wide(b)]
+
+        from_adobe.apply(px[..], got[..]).unwrap()
+        assert_slice_eq(got[..], want[..], file)
+end published_to_srgb
+
+@test("and in 16 bits, to every digit published")
+published_digits()
+    // display-p3-006: the one published colour given to six digits on both sides.
+    val px: [3]u16 = [wide(0.465377), wide(0.532768), wide(0.317713)]
+    var got: [3]u16 = [0, 0, 0]
+
+    transform(display_p3(), Rgb16, web(), Rgb16).unwrap().apply(px[..], got[..]).unwrap()
+    near(got[..], [0.448436, 0.53537, 0.288113], 2.0, "display-p3-006")
+
+    // The others are sRGB colours converted the other way, where nothing is out of range.
+    val green: [3]u16 = [0, wide(0.6), 0]
+
+    transform(web(), Rgb16, display_p3(), Rgb16).unwrap().apply(green[..], got[..]).unwrap()
+    near(got[..], [0.26374, 0.59085, 0.16434], 2.0, "predefined-005")
+
+    transform(web(), Rgb16, adobe_rgb(), Rgb16).unwrap().apply(green[..], got[..]).unwrap()
+    near(got[..], [0.33582, 0.59441, 0.13934], 2.0, "predefined-007")
+end published_digits
+
+// -- The arithmetic ----------------------------------------------------------------------------------
+
+private decoded(v: f64) -> f64 = if v <= 0.04045 then v / 12.92 else ((v + 0.055) / 1.055).pow(2.4)
+
+private encoded(light: f64) -> f64
+    val v = light.clamp(0.0, 1.0)
+
+    if v <= 0.0031308 then v * 12.92 else 1.055 * v.pow(1.0 / 2.4) - 0.055
+end encoded
+
+// Display P3 to sRGB by the definition: the curve, a matrix, the curve again. The matrix is worked
+// out in exact fractions from the two sets of primaries and D65.
+private by_hand(r: f64, g: f64, b: f64) -> [3]f64
+    val lr = decoded(r)
+    val lg = decoded(g)
+    val lb = decoded(b)
+
+    [encoded(1.22494017628056 * lr - 0.22494017628056 * lg),
+        encoded(-0.0420569547096882 * lr + 1.0420569547096883 * lg),
+        encoded(-0.0196375545903344 * lr - 0.0786360455506319 * lg + 1.0982736001409663 * lb)]
+end by_hand
+
+@test("8-bit pixels come within a level of the arithmetic, and 16-bit ones within a unit")
+close_to_the_arithmetic()
+    val n = 20000usize
+    val px = noise(n * 3)
+    val deep = noise16(n * 3)
+
+    var got: []u8 = [0; n * 3]
+    var got16: []u16 = [0; n * 3]
+
+    transform(display_p3(), Rgb8, web(), Rgb8).unwrap().apply(px, got).unwrap()
+    transform(display_p3(), Rgb16, web(), Rgb16).unwrap().apply(deep, got16).unwrap()
+
+    for i in 0..<n
+        val at = i * 3
+        val want = by_hand(f64(px[at]) / 255.0, f64(px[at + 1]) / 255.0, f64(px[at + 2]) / 255.0)
+
+        for k in 0..<3
+            assert((f64(got[at + k]) - want[k] * 255.0).abs() <= 1.0, "an 8-bit pixel is off")
+
+        near(got16[at..<at + 3], by_hand(f64(deep[at]) / 65535.0, f64(deep[at + 1]) / 65535.0,
+            f64(deep[at + 2]) / 65535.0), 1.0, "a 16-bit pixel")
+end close_to_the_arithmetic
+
+@test("sixteen bits on one side only are exact too")
+exact_across_depths()
+    val n = 20000usize
+    val px = noise(n * 3)
+    val deep = noise16(n * 3)
+
+    var got: []u8 = [0; n * 3]
+    var got16: []u16 = [0; n * 3]
+
+    transform(display_p3(), Rgb8, web(), Rgb16).unwrap().apply(px, got16).unwrap()
+    transform(display_p3(), Rgb16, web(), Rgb8).unwrap().apply(deep, got).unwrap()
+
+    for i in 0..<n
+        val at = i * 3
+
+        near(got16[at..<at + 3], by_hand(f64(px[at]) / 255.0, f64(px[at + 1]) / 255.0,
+            f64(px[at + 2]) / 255.0), 1.0, "8 to 16")
+
+        val want = by_hand(f64(deep[at]) / 65535.0, f64(deep[at + 1]) / 65535.0, f64(deep[at + 2]) / 65535.0)
+
+        for k in 0..<3
+            assert((f64(got[at + k]) - want[k] * 255.0).abs() <= 0.51, "16 to 8 is off")
+end exact_across_depths
+
+@test("`exact` computes what the tables of a CMYK profile only come near")
+exact_is_exact()
+    val px = noise(4 * 5000)
+    val deep: []u16 = [0; px.len]
+
+    for i in 0..<px.len
+        deep[i] = u16(px[i]) * 257
+
+    var fast: []u8 = [0; 3 * 5000]
+    var full: []u8 = [0; 3 * 5000]
+    var reference: []u8 = [0; 3 * 5000]
+
+    transform(press(), Cmyk8, web(), Rgb8).unwrap().apply(px, fast).unwrap()
+    transform(press(), Cmyk8, web(), Rgb8, exact = true).unwrap().apply(px, full).unwrap()
+    transform(press(), Cmyk16, web(), Rgb8).unwrap().apply(deep, reference).unwrap()
+
+    assert_slice_eq(full, reference, "exact is not what 16 bits answers")
+    assert(worst(fast, full) > 0, "this fixture cannot tell the two apart")
+end exact_is_exact
+
+private worst(a: []const u8, b: []const u8) -> int
+    assert_eq(a.len, b.len, "two sizes")
+
+    var most = 0
+
+    for i in 0..<a.len
+        val d = (int(a[i]) - int(b[i])).abs()
+
+        if d > most then most = d
+
+    most
+end worst
+
+// -- Layouts -----------------------------------------------------------------------------------------
+
+@test("every layout has the shape it says")
+layouts_describe_themselves()
+    for (layout, channels, bits, alpha, space, name) in [
+            (Gray8, 1usize, 8, false, Gray, "8-bit gray"), (Rgb8, 3, 8, false, Rgb, "8-bit RGB"),
+            (Rgba8, 4, 8, true, Rgb, "8-bit RGBA"), (Cmyk8, 4, 8, false, Cmyk, "8-bit CMYK"),
+            (Gray16, 1, 16, false, Gray, "16-bit gray"), (Rgb16, 3, 16, false, Rgb, "16-bit RGB"),
+            (Rgba16, 4, 16, true, Rgb, "16-bit RGBA"), (Cmyk16, 4, 16, false, Cmyk, "16-bit CMYK")]
+        assert_eq(layout.channels(), channels, name)
+        assert_eq(layout.bits(), bits, name)
+        assert_eq(layout.has_alpha(), alpha, name)
+        assert(layout.space() == space, name)
+        assert_eq(f"$layout", name)
+end layouts_describe_themselves
+
+@test("white and black arrive as white and black from every layout to every other")
+every_pair()
+    val all = [Gray8, Rgb8, Rgba8, Cmyk8, Gray16, Rgb16, Rgba16, Cmyk16]
+    val gray = gray_profile(D65, Srgb).unwrap()
+    val rgb = web()
+    val cmyk = press()
+
+    of(l: Layout) -> &Profile = l.space() match
+        Gray -> gray
+        Cmyk -> cmyk
+        _ -> rgb
+
+    for a in all
+        for b in all
+            // Compensating makes a printer's black, which is dark grey ink, a screen's black.
+            val from_print = a.space() == Cmyk
+            val to_print = b.space() == Cmyk
+            val t = transform(of(a), a, of(b), b, black_point = from_print && !to_print).unwrap()
+
+            // Two pixels: white, then black.
+            var src: [8]u8 = [0; 8]
+            var src16: [8]u16 = [0; 8]
+            val n = a.channels()
+
+            for k in 0..<n
+                val ink = a.space() == Cmyk
+
+                if a.has_alpha() && k == 3
+                    src[k] = 255
+                    src[n + k] = 255
+                elif !ink
+                    src[k] = 255
+                elif k == 3
+                    src[n + k] = 255
+
+            for i in 0..<8
+                src16[i] = u16(src[i]) * 257
+
+            var dst: [8]u8 = [77; 8]
+            var dst16: [8]u16 = [7777; 8]
+            val m = b.channels() * 2
+
+            if a.bits() == 8 && b.bits() == 8 then t.apply(src[0..<n * 2], dst[0..<m]).unwrap()
+            elif a.bits() == 8 then t.apply(src[0..<n * 2], dst16[0..<m]).unwrap()
+            elif b.bits() == 8 then t.apply(src16[0..<n * 2], dst[0..<m]).unwrap()
+            else t.apply(src16[0..<n * 2], dst16[0..<m]).unwrap()
+
+            for i in 0..<m
+                val got = if b.bits() == 8 then int(dst[i]) else int(dst16[i]) / 257
+                val k = i % b.channels()
+                val black = i >= b.channels()
+
+                val want = if b.has_alpha() && k == 3 then 255
+                    elif to_print && black && k == 3 then (if from_print then 153 else 255)
+                    elif to_print then 0
+                    elif black then 0
+                    else 255
+
+                // Ink to ink, the black that arrives is a lightness of 40: three fifths of the ink.
+                val slack = if from_print || to_print then 3 else 0
+
+                assert((got - want).abs() <= slack, f"$a to $b, sample $i%d: $got%d and not $want%d")
+
+            for i in m..<8
+                assert_eq(dst[i], 77, "wrote past the pixels")
+                assert_eq(dst16[i], 7777, "wrote past the pixels")
+end every_pair
+
+@test("alpha is copied, dropped, or made opaque")
+alpha()
+    val p3 = display_p3()
+    val px: [8]u8 = [200, 100, 50, 0, 10, 20, 30, 137]
+    val bare: [6]u8 = [200, 100, 50, 10, 20, 30]
+
+    var plain: [6]u8 = [0; 6]
+    var four: [8]u8 = [9; 8]
+    var three: [6]u8 = [9; 6]
+    var deep: [8]u16 = [9; 8]
+
+    transform(p3, Rgb8, web(), Rgb8).unwrap().apply(bare[..], plain[..]).unwrap()
+
+    // A transparent pixel's colour is converted like any other.
+    transform(p3, Rgba8, web(), Rgba8).unwrap().apply(px[..], four[..]).unwrap()
+    assert_slice_eq(four[..], [plain[0], plain[1], plain[2], 0, plain[3], plain[4], plain[5], 137][..])
+
+    transform(p3, Rgba8, web(), Rgb8).unwrap().apply(px[..], three[..]).unwrap()
+    assert_slice_eq(three[..], plain[..])
+
+    transform(p3, Rgb8, web(), Rgba8).unwrap().apply(bare[..], four[..]).unwrap()
+    assert_slice_eq(four[..], [plain[0], plain[1], plain[2], 255, plain[3], plain[4], plain[5], 255][..])
+
+    transform(p3, Rgba8, web(), Rgba16).unwrap().apply(px[..], deep[..]).unwrap()
+    assert_eq(deep[3], 0)
+    assert_eq(deep[7], 137 * 257)
+
+    transform(p3, Rgb8, web(), Rgba16).unwrap().apply(bare[..], deep[..]).unwrap()
+    assert_eq(deep[3], 65535)
+    assert_eq(deep[7], 65535)
+end alpha
+
+@test("in place gives what a separate destination gives")
+in_place()
+    for layout in [Rgb8, Rgba8]
+        val t = transform(display_p3(), layout, web(), layout).unwrap()
+        val px = noise(1200)
+        var apart: []u8 = [0; 1200]
+
+        t.apply(px, apart).unwrap()
+        assert(worst(px, apart) > 0, "nothing was converted")
+        t.apply_in_place(px).unwrap()
+        assert_slice_eq(px, apart, f"$layout")
+
+    for layout in [Rgb16, Rgba16]
+        val t = transform(display_p3(), layout, web(), layout).unwrap()
+        val px = noise16(1200)
+        var apart: []u16 = [0; 1200]
+
+        t.apply(px, apart).unwrap()
+        t.apply_in_place(px).unwrap()
+        assert_slice_eq(px, apart, f"$layout")
+end in_place
+
+@test("in place is refused between two layouts, whatever their sizes")
+in_place_needs_one_layout()
+    var px: [12]u8 = [5; 12]
+    var deep: [12]u16 = [5; 12]
+
+    val same_size = transform(press(), Cmyk8, web(), Rgba8).unwrap()
+
+    same_size.apply_in_place(px[..]).unwrap_err() match
+        Layouts(a, b) -> assert(a == Cmyk8 && b == Rgba8)
+        e -> panic(f"expected Layouts and got $e")
+
+    val other = transform(display_p3(), Rgb16, web(), Rgb8).unwrap()
+
+    assert_eq(name_of(other.apply_in_place(px[..]).unwrap_err()), "Layouts")
+    assert_eq(name_of(other.apply_in_place(deep[..]).unwrap_err()), "Layouts")
+
+    for b in px
+        assert_eq(b, 5, "a refused conversion wrote something")
+end in_place_needs_one_layout
+
+@test("a slice of the wrong length or depth is refused, and nothing is written")
+slices_are_checked()
+    val t = transform(display_p3(), Rgb8, web(), Rgba8).unwrap()
+    val px = noise(30)
+    var dst: [44]u8 = [99; 44]
+    var deep: [40]u16 = [99; 40]
+
+    t.apply(px[0..<29], dst[0..<40]).unwrap_err() match
+        PartialPixel(samples, channels) -> assert(samples == 29 && channels == 3)
+        e -> panic(f"expected PartialPixel and got $e")
+
+    for n in [0usize, 30, 36, 39, 41, 44]
+        t.apply(px, dst[0..<n]).unwrap_err() match
+            Length(needed, given) -> assert(needed == 40 && given == n)
+            e -> panic(f"expected Length and got $e")
+
+    t.apply(px, deep[..]).unwrap_err() match
+        Depth(layout) -> assert(layout == Rgba8)
+        e -> panic(f"expected Depth and got $e")
+
+    val deep_t = transform(display_p3(), Rgb16, web(), Rgb16).unwrap()
+
+    assert_eq(name_of(deep_t.apply(px, dst[0..<30]).unwrap_err()), "Depth")
+    assert_eq(name_of(deep_t.apply(px, deep[0..<30]).unwrap_err()), "Depth")
+    assert_eq(name_of(deep_t.apply_in_place(dst[0..<30]).unwrap_err()), "Depth")
+
+    for b in dst
+        assert_eq(b, 99, "a refused conversion wrote something")
+    for v in deep
+        assert_eq(v, 99, "a refused conversion wrote something")
+
+    // No pixels at all is a conversion of nothing.
+    t.apply(px[0..<0], dst[0..<0]).unwrap()
+end slices_are_checked
+
+@test("a source and a destination that overlap are refused unless they are the same pixels")
+overlap()
+    val t = transform(display_p3(), Rgb8, web(), Rgb8).unwrap()
+    val px = noise(60)
+    val before = copied(px)
+
+    assert_eq(name_of(t.apply(px[0..<30], px[3..<33]).unwrap_err()), "Overlap")
+    assert_eq(name_of(t.apply(px[3..<33], px[0..<30]).unwrap_err()), "Overlap")
+    assert_eq(name_of(t.apply(px[0..<30], px[29..<59]).unwrap_err()), "Overlap")
+
+    val wider = transform(display_p3(), Rgb8, web(), Rgba8).unwrap()
+
+    assert_eq(name_of(wider.apply(px[0..<30], px[0..<40]).unwrap_err()), "Overlap")
+    assert_slice_eq(px, before, "a refused conversion wrote something")
+
+    // Neighbours do not overlap.
+    t.apply(px[0..<30], px[30..<60]).unwrap()
+    t.apply(px[30..<60], px[0..<30]).unwrap()
+end overlap
+
+@test("an image larger than one piece is converted to its last pixel")
+large_images()
+    val n = PIECE * 2 + 5
+    val one = noise(3 * 1021)
+    var px: []u8 = [0; n * 3]
+
+    for i in 0..<px.len
+        px[i] = one[i % one.len]
+
+    var want: []u8 = [0; one.len]
+    var got: []u8 = [0; n * 4]
+
+    transform(display_p3(), Rgb8, web(), Rgb8).unwrap().apply(one, want).unwrap()
+    transform(display_p3(), Rgb8, web(), Rgba8).unwrap().apply(px, got).unwrap()
+
+    for i in 0..<n
+        for k in 0..<3
+            if got[i * 4 + k] != want[(i * 3 + k) % one.len] then panic(f"pixel $i%d is wrong")
+
+        if got[i * 4 + 3] != 255 then panic(f"pixel $i%d is not opaque")
+end large_images
+
+// -- Reading profiles --------------------------------------------------------------------------------
+
+@test("the built-in sRGB says what it is")
+srgb_describes_itself()
+    val p = web()
+
+    assert(p.space() == Rgb)
+    assert(p.class() == DisplayDevice)
+    assert_eq(p.version().major, 4)
+    assert_eq(p.description(), "sRGB built-in")
+end srgb_describes_itself
+
+@test("a profile's space, class and version are the ones in its header")
+header_fields()
+    val p = press()
+
+    assert(p.space() == Cmyk)
+    assert(p.class() == OutputDevice)
+    assert_eq(f"${p.version()}", "2.4.0")
+    assert_eq(p.description(), "")
+
+    val bytes = web().to_bytes().unwrap()
+
+    bytes[9] = 0x32
+    assert_eq(f"${open(bytes).unwrap().version()}", "4.3.2")
+
+    for (code, class) in [("scnr", InputDevice), ("mntr", DisplayDevice), ("prtr", OutputDevice),
+            ("spac", ColorSpace), ("link", DeviceLink), ("abst", Abstract), ("nmcl", NamedColor)]
+        for i in 0..<4
+            bytes[12 + i] = code.bytes[i]
+
+        assert(open(bytes).unwrap().class() == class, code)
+
+    for (code, space) in [("GRAY", Gray), ("RGB ", Rgb), ("CMYK", Cmyk), ("Lab ", Lab), ("XYZ ", Xyz),
+            ("6CLR", OtherSpace(0x36434C52)), ("HSV ", OtherSpace(0x48535620))]
+        for i in 0..<4
+            bytes[16 + i] = code.bytes[i]
+
+        assert(open(bytes).unwrap().space() == space, code)
+
+    assert_eq(f"${OtherSpace(0x36434C52)}", "'6CLR'")
+    assert(OtherSpace(0x36434C52) != OtherSpace(0x48535620))
+end header_fields
+
+@test("bytes that are not a profile are not one")
+not_a_profile()
+    val junk = noise(4000)
+
+    assert_eq(name_of(open([]).unwrap_err()), "NotProfile")
+    assert_eq(name_of(open(junk).unwrap_err()), "NotProfile")
+
+    val bytes = web().to_bytes().unwrap()
+
+    for i in 36..<40
+        val damaged = copied(bytes)
+
+        damaged[i] ^= 1
+        assert_eq(name_of(open(damaged).unwrap_err()), "NotProfile")
+end not_a_profile
+
+@test("a profile cut at any length is refused")
+truncated()
+    for whole in [web().to_bytes().unwrap(), printer()]
+        for n in 0..<whole.len
+            open(whole[0..<n]).unwrap_err() match
+                NotProfile -> assert(n < 40, f"$n%d bytes have the signature")
+                Truncated(declared, given) -> assert(n >= 40 && declared == whole.len && given == n)
+                e -> panic(f"$n%d bytes: $e")
+end truncated
+
+@test("a length that does not match the data")
+declared_length()
+    val bytes = web().to_bytes().unwrap()
+    val n = u32(bytes.len)
+
+    for more in [n + 1, 0x7FFFFFFFu32, 0xFFFFFFFFu32]
+        val damaged = copied(bytes)
+
+        set32(damaged, 0, more)
+        assert_eq(name_of(open(damaged).unwrap_err()), "Truncated")
+
+    for less in [0u32, 1, 127]
+        val damaged = copied(bytes)
+
+        set32(damaged, 0, less)
+        open(damaged).unwrap_err() match
+            Corrupt(detail) -> assert(detail.contains("less than its header"), detail)
+            e -> panic(f"expected Corrupt and got $e")
+
+    // A header and nothing else has no list of parts.
+    val headless = copied(bytes)
+
+    set32(headless, 0, 128)
+    assert_eq(name_of(open(headless).unwrap_err()), "Corrupt")
+
+    // A length that leaves out the last parts opens, as Little CMS has it, and cannot be used. The
+    // error has what was said when it was opened.
+    val short = copied(bytes)
+
+    set32(short, 0, 300)
+
+    val e = transform(open(short).unwrap(), Rgb8, web(), Rgb8).unwrap_err()
+
+    assert_eq(name_of(e), "NoConversion")
+    assert(e.message().contains("Couldn't link the profiles"), e.message())
+
+    // Older versions open one without a word.
+    if c.get_encoded_cmm_version() >= 2200 then
+        assert(e.message().contains("'size' field in header seems incorrect"), e.message())
+
+    // Padding after the profile is not part of it.
+    var padded: []u8 = [0xAB; bytes.len + 13]
+
+    for i in 0..<bytes.len
+        padded[i] = bytes[i]
+
+    assert_slice_eq(open(padded).unwrap().to_bytes().unwrap(), bytes)
+end declared_length
+
+@test("the bytes are copied, so the caller's may go")
+bytes_are_copied()
+    val bytes = web().to_bytes().unwrap()
+    val before = copied(bytes)
+    val p = open(bytes).unwrap()
+
+    for i in 0..<bytes.len
+        bytes[i] = 0xFF
+
+    assert(p.same_as(web()).unwrap())
+    assert_slice_eq(p.to_bytes().unwrap(), before)
+end bytes_are_copied
+
+@test("an error carries Little CMS's own words")
+errors_have_words()
+    val bytes = web().to_bytes().unwrap()
+
+    // More parts than any profile has.
+    val many = copied(bytes)
+
+    set32(many, 128, 5000)
+    open(many).unwrap_err() match
+        Corrupt(detail) -> assert_eq(detail, "Too many tags (5000)")
+        e -> panic(f"expected Corrupt and got $e")
+
+    // The second part renamed as the first.
+    val twice = copied(bytes)
+
+    for i in 0..<4
+        twice[132 + 12 + i] = twice[132 + i]
+
+    open(twice).unwrap_err() match
+        Corrupt(detail) -> assert_eq(detail, "Duplicate tag found")
+        e -> panic(f"expected Corrupt and got $e")
+
+    val strange = copied(bytes)
+
+    strange[12] = u8('?')
+    assert(open(strange).unwrap_err().message().contains("Unsupported device class"))
+end errors_have_words
+
+private var overheard = 0
+
+private eavesdrop(context: *c.Context, code: u32, text: *const u8)
+    overheard += 1
+
+@test("messages stay with the handle they are about, and never reach the process's own handler")
+messages_are_private()
+    set_global_log_error_handler(&eavesdrop)
+
+    defer set_global_log_error_handler(null)
+
+    val short = web().to_bytes().unwrap()
+
+    set32(short, 0, 300)
+
+    val damaged = open(short).unwrap()
+    val sound = transform(open(printer(both_ways = false)).unwrap(), Cmyk8, web(), Rgb8).unwrap()
+
+    assert_eq(name_of(transform(damaged, Rgb8, web(), Rgb8).unwrap_err()), "NoConversion")
+    assert_eq(name_of(open(noise(500)).unwrap_err()), "NotProfile")
+
+    // A failure elsewhere says nothing about the damaged one.
+    val one_way = open(printer(both_ways = false)).unwrap()
+    val e = transform(web(), Rgb8, one_way, Cmyk8).unwrap_err()
+
+    assert_eq(name_of(e), "NoConversion")
+    assert(!e.message().contains("header"), e.message())
+
+    // A failure is reported once, and not again with the next one.
+    val again = transform(damaged, Rgb8, web(), Rgb8).unwrap_err()
+
+    assert(!again.message().contains("header"), again.message())
+
+    val bare: [4]u8 = [0; 4]
+    var out: [3]u8 = [0; 3]
+
+    sound.apply(bare[..], out[..]).unwrap()
+    assert_eq(overheard, 0)
+end messages_are_private
+
+@test("a profile that does not fit the pixels is an error")
+mismatches()
+    transform(press(), Rgb8, web(), Rgb8).unwrap_err() match
+        Mismatch(space, layout) -> assert(space == Cmyk && layout == Rgb8)
+        e -> panic(f"expected Mismatch and got $e")
+
+    transform(web(), Rgb8, press(), Rgba8).unwrap_err() match
+        Mismatch(space, layout) -> assert(space == Cmyk && layout == Rgba8)
+        e -> panic(f"expected Mismatch and got $e")
+
+    assert_eq(name_of(transform(web(), Gray8, web(), Rgb8).unwrap_err()), "Mismatch")
+
+    // Four channels are not enough to be CMYK.
+    assert_eq(name_of(transform(web(), Cmyk8, web(), Rgb8).unwrap_err()), "Mismatch")
+
+    // The header may claim what the rest does not bear out.
+    val bytes = web().to_bytes().unwrap()
+
+    for i in 0..<4
+        bytes[16 + i] = "CMYK".bytes[i]
+
+    assert_eq(name_of(transform(open(bytes).unwrap(), Cmyk8, web(), Rgb8).unwrap_err()), "NoConversion")
+end mismatches
+
+@test("a recipe is not a description of pixels")
+recipes_are_refused()
+    val bytes = web().to_bytes().unwrap()
+
+    for code in ["link", "abst", "nmcl"]
+        for i in 0..<4
+            bytes[12 + i] = code.bytes[i]
+
+        val p = open(bytes).unwrap()
+
+        assert_eq(name_of(transform(p, Rgb8, web(), Rgb8).unwrap_err()), "Unsuited")
+        assert_eq(name_of(transform(web(), Rgb8, p, Rgb8).unwrap_err()), "Unsuited")
+        assert_eq(name_of(p.same_as(web()).unwrap_err()), "Unsuited")
+        assert_eq(name_of(web().same_as(p).unwrap_err()), "Unsuited")
+end recipes_are_refused
+
+// Everything a program would do with a profile from a stranger. Any answer will do.
+private exercise(bytes: []const u8, layout: Layout, exact: bool)
+    val p = open(bytes) match
+        Ok(p) -> p
+        Err(_) -> return
+
+    val target = web()
+
+    p.description()
+    p.version()
+    p.class()
+
+    p.same_as(target) match
+        Ok(_) -> ()
+        Err(_) -> ()
+
+    transform(p, layout, target, Rgb8, exact = exact) match
+        Ok(t) ->
+            val px = noise(8 * layout.channels())
+            var out: [24]u8 = [0; 24]
+
+            t.apply(px, out[..]).unwrap()
+        Err(_) -> ()
+
+    p.to_bytes() match
+        Ok(_) -> ()
+        Err(_) -> ()
+end exercise
+
+@test("damage to any part of a profile is survived")
+corrupt()
+    for (whole, layout) in [(display_p3().to_bytes().unwrap(), Rgb8), (printer(), Cmyk8)]
+        // Tables for four channels take thirty times as long to make as all the rest, so most of the
+        // damaged CMYK profiles are used without them.
+        exact(i: usize) -> bool = layout == Cmyk8 && i % 16 != 0
+
+        var i = 0usize
+
+        while i < whole.len
+            for flip in [0xFFu8, 0x80, 0x01]
+                val damaged = copied(whole)
+
+                damaged[i] ^= flip
+                exercise(damaged, layout, exact(i))
+
+            // All of the headers, and then a sample of the tables.
+            i += if i < 640 then 1 else 41
+
+        // Four bytes at a time, where lengths and offsets are.
+        for at in 0..<(whole.len.min(640) / 4)
+            for v in [0u32, 0xFFFFFFFF, 0x7FFFFFFF]
+                val damaged = copied(whole)
+
+                set32(damaged, at * 4, v)
+                exercise(damaged, layout, exact(at))
+end corrupt
+
+// -- Writing profiles --------------------------------------------------------------------------------
+
+@test("a profile written and read back is the same profile")
+round_trip()
+    for p in [web(), display_p3(), adobe_rgb(), gray_profile(D50, Gamma(1.8)).unwrap(), press()]
+        val bytes = p.to_bytes().unwrap()
+        val back = open(bytes).unwrap()
+
+        assert_eq(big_endian(bytes, 0), u32(bytes.len), "the length it states")
+        assert(back.same_as(p, tolerance = 0.02).unwrap())
+        assert(back.space() == p.space() && back.class() == p.class())
+        assert_eq(back.description(), p.description())
+        assert_slice_eq(back.to_bytes().unwrap(), bytes, "written twice")
+
+        // Using a profile does not change it.
+        assert_slice_eq(p.to_bytes().unwrap(), bytes, "written after use")
+
+    assert_slice_eq(press().to_bytes().unwrap(), printer(), "not what was opened")
+
+    // The answer is the caller's own to write on.
+    val p = press()
+
+    p.to_bytes().unwrap()[0] = 0xFF
+    assert_slice_eq(p.to_bytes().unwrap(), printer())
+end round_trip
+
+@test("a profile made here has a fixed date, and one that was read keeps its own")
+dates()
+    val bytes = web().to_bytes().unwrap()
+
+    // 2000-01-01 00:00:00.
+    assert_slice_eq(bytes[24..<36], [0x07u8, 0xD0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0][..])
+
+    // 2026-06-15 12:30:45, as `printer` has it.
+    val theirs = press().to_bytes().unwrap()
+
+    assert_slice_eq(theirs[24..<36], printer()[24..<36])
+end dates
+
+@test("a description is any text, and comes back whole")
+descriptions()
+    // A slice of a longer string, which has no zero after it.
+    val cut = "Display P3 and more"[0..<10]
+
+    for text in [cut, "Écran à côté", "写真"]
+        val p = rgb_profile(D65, P3_PRIMARIES, Srgb, text).unwrap()
+
+        assert_eq(p.description(), text)
+        assert_eq(open(p.to_bytes().unwrap()).unwrap().description(), text, "after writing")
+
+        assert_eq(gray_profile(D65, Srgb, text).unwrap().description(), text)
+
+    // Whatever the length, the text ends where it should.
+    var longer = "x"
+
+    for _ in 0..<40
+        assert_eq(gray_profile(D65, Srgb, longer).unwrap().description(), longer)
+        longer = longer + "x"
+
+    assert_eq(rgb_profile(D65, P3_PRIMARIES, Srgb).unwrap().description(), "RGB built-in")
+
+    // Little CMS reads characters it cannot write: two letters in a file replaced by the pair of
+    // 16-bit halves that is one emoji.
+    val bytes = rgb_profile(D65, P3_PRIMARIES, Srgb, "photo XY ok").unwrap().to_bytes().unwrap()
+    var replaced = 0
+
+    for i in 0..<bytes.len - 3
+        if bytes[i] == 0 && bytes[i + 1] == u8('X') && bytes[i + 2] == 0 && bytes[i + 3] == u8('Y')
+            bytes[i] = 0xD8
+            bytes[i + 1] = 0x3D
+            bytes[i + 2] = 0xDC
+            bytes[i + 3] = 0xF7
+            replaced += 1
+
+    assert_eq(replaced, 1)
+    assert_eq(open(bytes).unwrap().description(), "photo 📷 ok")
+
+    for text in ["photo 📷 ok", "a\0b"]
+        assert_eq(name_of(rgb_profile(D65, P3_PRIMARIES, Srgb, text).unwrap_err()), "Setting")
+
+    // Half of a pair is not a character.
+    assert_eq(narrow([0x41u32, 0xD83D, 0x42][..]), "A\u{FFFD}B")
+    assert_eq(narrow([0xD83Du32][..]), "\u{FFFD}")
+end descriptions
+
+// -- Making profiles ---------------------------------------------------------------------------------
+
+@test("sRGB from its numbers is the built-in one")
+srgb_from_numbers()
+    val ours = rgb_profile(D65, SRGB_PRIMARIES, Srgb).unwrap()
+
+    assert(ours.difference(web()).unwrap() < 0.02)
+end srgb_from_numbers
+
+@test("the ways of giving a curve agree")
+curves_agree()
+    val by_name = rgb_profile(D65, SRGB_PRIMARIES, Srgb).unwrap()
+    val by_formula = rgb_profile(D65, SRGB_PRIMARIES,
+        Parametric(2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045)).unwrap()
+
+    var light: []u16 = [0; 4096]
+
+    for i in 0..<light.len
+        light[i] = wide(decoded(f64(i) / 4095.0))
+
+    val by_table = rgb_profile(D65, SRGB_PRIMARIES, Table(light)).unwrap()
+
+    assert(by_name.difference(by_formula).unwrap() < 0.001)
+    assert(by_name.difference(by_table).unwrap() < 0.05)
+
+    val straight = rgb_profile(D65, SRGB_PRIMARIES, Gamma(1.0)).unwrap()
+
+    assert(straight.difference(rgb_profile(D65, SRGB_PRIMARIES, Table([0, 65535])).unwrap()).unwrap() < 0.01)
+    assert(!straight.same_as(by_name).unwrap())
+end curves_agree
+
+@test("each number of a formula arrives in its own place")
+parametric_places()
+    // Grey light, by the formula and by the profile, on both sides of the join.
+    val p = gray_profile(D65, Parametric(1.7, 0.9, 0.05, 0.3, 0.2)).unwrap()
+    val t = transform(p, Gray16, gray_profile(D65, Gamma(1.0)).unwrap(), Gray16).unwrap()
+
+    for v in [0.0, 0.1, 0.19, 0.21, 0.5, 0.8, 1.0]
+        val want = if v >= 0.2 then (0.9 * v + 0.05).pow(1.7) else 0.3 * v
+        var got: [1]u16 = [0]
+
+        t.apply([wide(v)][..], got[..]).unwrap()
+
+        val off = (f64(got[0]) - want * 65535.0).abs()
+
+        assert(off <= 4.0, f"at $v it is $off off")
+end parametric_places
+
+@test("a grey profile's curve is its own")
+grey()
+    val p = gray_profile(D65, Gamma(1.8)).unwrap()
+
+    assert(p.space() == Gray)
+
+    val t = transform(p, Gray8, web(), Rgb8, exact = true).unwrap()
+
+    for v in [0u8, 40, 128, 200, 255]
+        val px: [1]u8 = [v]
+        var got: [3]u8 = [1, 2, 3]
+        val want = u8((encoded((f64(v) / 255.0).pow(1.8)) * 255.0).round())
+
+        t.apply(px[..], got[..]).unwrap()
+        assert_slice_eq(got[..], [want, want, want][..], f"grey $v%d")
+end grey
+
+@test("numbers no profile can be made from are refused")
+bad_numbers()
+    val nan = 0.0 / 0.0
+    val at = Chromaticity(0.3, 0.3)
+
+    for white in [Chromaticity(0.3, 0.0), Chromaticity(0.0, 0.3), Chromaticity(-0.1, 0.3),
+            Chromaticity(0.7, 0.4), Chromaticity(nan, 0.3), Chromaticity(0.3, nan)]
+        assert_eq(name_of(rgb_profile(white, SRGB_PRIMARIES, Srgb).unwrap_err()), "Setting")
+        assert_eq(name_of(gray_profile(white, Srgb).unwrap_err()), "Setting")
+
+    for wrong in [Chromaticity(0.3, 0.0), Chromaticity(nan, 0.3), Chromaticity(0.3, nan),
+            Chromaticity(3.0, 0.3)]
+        val s = SRGB_PRIMARIES
+
+        for (name, p) in [("red", Primaries(wrong, s.green, s.blue)),
+                ("green", Primaries(s.red, wrong, s.blue)), ("blue", Primaries(s.red, s.green, wrong))]
+            assert(rgb_profile(D65, p, Srgb).unwrap_err().message().contains(name), name)
+
+    // All in one place, and all on one line.
+    assert_eq(name_of(rgb_profile(D65, Primaries(at, at, at), Srgb).unwrap_err()), "Setting")
+    assert_eq(name_of(rgb_profile(D65, Primaries(Chromaticity(0.2, 0.2), Chromaticity(0.3, 0.3),
+        Chromaticity(0.4, 0.4)), Srgb).unwrap_err()), "Setting")
+
+    var long: []u16 = [0; 65531]
+
+    for curve in [Gamma(0.0), Gamma(-2.2), Gamma(nan), Gamma(101.0), Table([]), Table([5]), Table(long),
+            Parametric(nan, 1.0, 0.0, 1.0, 0.0), Parametric(0.0, 1.0, 0.0, 1.0, 0.0),
+            Parametric(2.0, 40000.0, 0.0, 1.0, 0.0), Parametric(2.0, 1.0, nan, 1.0, 0.0),
+            Parametric(2.0, 1.0, 0.0, nan, 0.0), Parametric(2.0, 1.0, 0.0, 1.0, nan)]
+        assert_eq(name_of(rgb_profile(D65, SRGB_PRIMARIES, curve).unwrap_err()), "Setting")
+        assert_eq(name_of(gray_profile(D65, curve).unwrap_err()), "Setting")
+
+    // The longest table there may be.
+    gray_profile(D65, Table(long[0..<65530])).unwrap()
+
+    // A blue below the diagram is what ACES has.
+    rgb_profile(Chromaticity(0.32168, 0.33767), Primaries(Chromaticity(0.7347, 0.2653),
+        Chromaticity(0.0, 1.0), Chromaticity(0.0001, -0.077)), Gamma(1.0)).unwrap()
+end bad_numbers
+
+// -- Whether two profiles are the same ---------------------------------------------------------------
+
+@test("profiles that show the same colours are the same, and near ones are not")
+sameness()
+    val s = web()
+
+    assert(s.same_as(s).unwrap())
+    assert(s.same_as(rgb_profile(D65, SRGB_PRIMARIES, Srgb, "another name").unwrap()).unwrap())
+
+    // Close enough to sRGB to be mistaken for it.
+    for other in [rgb_profile(D65, SRGB_PRIMARIES, Gamma(2.2)).unwrap(), display_p3(), adobe_rgb()]
+        assert(!s.same_as(other).unwrap(), other.description())
+        assert(!other.same_as(s).unwrap(), other.description())
+
+    // The tolerance is in CIE Lab: a 2.2 gamma is 6.2 away at the most.
+    val plain = rgb_profile(D65, SRGB_PRIMARIES, Gamma(2.2)).unwrap()
+
+    assert(s.same_as(plain, tolerance = 6.5).unwrap())
+    assert(!s.same_as(plain, tolerance = 6.0).unwrap())
+end sameness
+
+@test("sameness is asked of grey and CMYK too, and across spaces the answer is no")
+sameness_of_others()
+    val gray = gray_profile(D65, Srgb).unwrap()
+
+    assert(gray.same_as(gray_profile(D65, Srgb).unwrap()).unwrap())
+    assert(!gray.same_as(gray_profile(D65, Gamma(1.8)).unwrap()).unwrap())
+    assert(press().same_as(press()).unwrap())
+
+    // The black ink of the table that is compared, a lightness of 40, made 45.
+    val bytes = printer()
+    val a2b1 = 132 + 12 * 2
+    val nodes = usize(big_endian(bytes, a2b1 + 4)) + 48 + 4 * 256
+
+    assert_eq(bytes[nodes + 3], 102)
+    bytes[nodes + 3] = 115
+    assert(!press().same_as(open(bytes).unwrap()).unwrap())
+
+    assert(!gray.same_as(web()).unwrap())
+    assert(!web().same_as(press()).unwrap())
+
+    // Six inks are more than this package compares, and it says so.
+    for i in 0..<4
+        bytes[16 + i] = "6CLR".bytes[i]
+
+    assert_eq(name_of(open(bytes).unwrap().same_as(open(bytes).unwrap()).unwrap_err()), "NoConversion")
+end sameness_of_others
+
+@test("macOS's own profiles: its sRGB is sRGB, and its Display P3 is what the numbers make")
+system_profiles()
+    val theirs = system_profile("sRGB Profile.icc")
+
+    assert_eq(theirs.description(), "sRGB IEC61966-2.1")
+    assert(theirs.difference(web()).unwrap() < 0.05)
+
+    val p3 = system_profile("Display P3.icc")
+
+    assert_eq(p3.description(), "Display P3")
+    assert(p3.difference(display_p3()).unwrap() < 0.05)
+    assert(!p3.same_as(web()).unwrap())
+
+    assert(system_profile("AdobeRGB1998.icc").difference(adobe_rgb()).unwrap() < 0.05)
+    assert(!system_profile("ITU-709.icc").same_as(web()).unwrap())
+end system_profiles
+
+// -- Intents and the black point ---------------------------------------------------------------------
+
+private one_pixel(t: &Transform, ink: [4]u8) -> [3]u8
+    var out: [3]u8 = [1, 2, 3]
+
+    t.apply(ink[..], out[..]).unwrap()
+
+    out
+end one_pixel
+
+@test("each intent reads its own table")
+intents()
+    val black: [4]u8 = [0, 0, 0, 255]
+
+    // Lightness 20, 40 and 60 as sRGB greys, by CIE Lab's formula and sRGB's.
+    for (intent, l) in [(Perceptual, 20.0), (RelativeColorimetric, 40.0), (Saturation, 60.0)]
+        val want = u8((encoded(((l + 16.0) / 116.0).pow(3.0)) * 255.0).round())
+        val got = one_pixel(transform(press(), Cmyk8, old_web(), Rgb8, intent = intent,
+            black_point = false, exact = true).unwrap(), black)
+
+        assert(worst(got[..], [want, want, want][..]) <= 1, f"$want%d and not ${got[0]}%d")
+
+    // Bare paper is white, until it is asked for as it is: four fifths of the light.
+    val bare: [4]u8 = [0, 0, 0, 0]
+    val relative = one_pixel(transform(press(), Cmyk8, old_web(), Rgb8, exact = true).unwrap(), bare)
+    val absolute = one_pixel(transform(press(), Cmyk8, old_web(), Rgb8, intent = AbsoluteColorimetric,
+        exact = true).unwrap(), bare)
+    val paper = u8((encoded(0.8) * 255.0).round())
+
+    assert_slice_eq(relative[..], [255, 255, 255][..])
+    assert(worst(absolute[..], [paper, paper, paper][..]) <= 1, f"paper is ${absolute[0]}%d")
+end intents
+
+@test("the default is relative colorimetric, with the black point mapped")
+black_point()
+    val black: [4]u8 = [0, 0, 0, 255]
+    val by_default = one_pixel(transform(press(), Cmyk8, web(), Rgb8).unwrap(), black)
+    val without = one_pixel(transform(press(), Cmyk8, web(), Rgb8, black_point = false).unwrap(), black)
+
+    assert(by_default[0] <= 2, f"black is ${by_default[0]}%d")
+    assert((int(without[0]) - 94).abs() <= 1, f"uncompensated black is ${without[0]}%d")
+
+    // Of the three, only the relative table has black there, so the default is that one.
+    val named = one_pixel(transform(press(), Cmyk8, web(), Rgb8, intent = RelativeColorimetric,
+        black_point = false).unwrap(), black)
+
+    assert_slice_eq(named[..], without[..])
+end black_point
+
+@test("CMYK: full ink is the largest value, and the colours are the profile's")
+cmyk()
+    val t = transform(press(), Cmyk8, web(), Rgb8, black_point = false, exact = true).unwrap()
+
+    // The mixture of magenta and yellow has very nearly the Lab of sRGB's red: 54.3, 80.8, 69.9.
+    val red = one_pixel(t, [0, 255, 255, 0])
+
+    assert(worst(red[..], [255, 0, 0][..]) <= 4, f"${red[0]}%d ${red[1]}%d ${red[2]}%d")
+
+    // The other way: lightness 50 is half the black ink.
+    val back = transform(web(), Rgb8, press(), Cmyk8, black_point = false, exact = true).unwrap()
+    val middle: [3]u8 = [119; 3]
+    var ink: [4]u8 = [9; 4]
+
+    back.apply(middle[..], ink[..]).unwrap()
+    assert_slice_eq(ink[0..<3], [0, 0, 0][..])
+    assert((int(ink[3]) - 128).abs() <= 1, f"${ink[3]}%d of black")
+end cmyk
+
+@test("macOS's CMYK profile converts both ways")
+system_cmyk()
+    val p = system_profile("Generic CMYK Profile.icc")
+
+    assert(p.space() == Cmyk && p.class() == OutputDevice)
+
+    val out = transform(web(), Rgb8, p, Cmyk8).unwrap()
+    val back = transform(p, Cmyk8, web(), Rgb8).unwrap()
+
+    // Colours well inside what ink can do.
+    val px: [12]u8 = [255, 255, 255, 180, 120, 110, 100, 130, 120, 128, 128, 128]
+    var ink: [16]u8 = [0; 16]
+    var again: [12]u8 = [0; 12]
+
+    out.apply(px[..], ink[..]).unwrap()
+    back.apply(ink[..], again[..]).unwrap()
+    assert(worst(px[..], again[..]) <= 6, f"${worst(px[..], again[..])}%d away")
+end system_cmyk
+
+// -- Handles -----------------------------------------------------------------------------------------
+
+private converter() -> &Transform = transform(display_p3(), Rgb8, web(), Rgb8).unwrap()
+
+@test("a transform outlives its profiles")
+transform_outlives_profiles()
+    val t = converter()
+
+    // Others take the storage the profiles had.
+    for _ in 0..<50
+        press()
+
+    // display-p3-001, in the nearest 8-bit input.
+    val px: [3]u8 = [55, 126, 34]
+    var got: [3]u8 = [0; 3]
+
+    t.apply(px[..], got[..]).unwrap()
+    assert(worst(got[..], [0, 128, 0][..]) <= 5)
+end transform_outlives_profiles
+
+@test("handles release what they hold: thousands come and go, the failed ones too")
+handles_come_and_go()
+    val bad = web().to_bytes().unwrap()
+
+    set32(bad, 128, 5000)
+
+    for _ in 0..<2000
+        val t = converter()
+        var px: [3]u8 = [10, 20, 30]
+
+        t.apply_in_place(px[..]).unwrap()
+        assert(open(bad).is_err())
+        assert(transform(web(), Gray8, web(), Rgb8).is_err())
+        assert(gray_profile(D65, Gamma(0.0)).is_err())
+end handles_come_and_go
+
+@test("the version is Little CMS's")
+version_is_a_version()
+    assert(version()[0..<2] == "2." && version().len >= 3, version())
+
+// -- Against other programs --------------------------------------------------------------------------
+
+private command(name: string) -> string
+    for dir in ["/opt/homebrew/bin/", "/usr/local/bin/", "/usr/bin/"]
+        if exists(dir + name) then return dir + name
+
+    skip(f"$name is not installed on this machine")
+end command
+
+private cleared(dir: string)
+    remove_dir_all(dir).unwrap()
+
+private must_run(program: string, args: []const string)
+    assert_eq(run(program, args).unwrap(), Status.Exited(0), f"$program refused")
+
+@test("ImageMagick converts to the same pixels")
+magick_agrees()
+    val magick = command("magick")
+    val dir = make_temp_dir("sysl-lcms2").unwrap()
+
+    defer cleared(dir)
+
+    val px = noise(64 * 64 * 3)
+    var ours: []u8 = [0; px.len]
+
+    transform(display_p3(), Rgb8, web(), Rgb8).unwrap().apply(px, ours).unwrap()
+
+    write_bytes(dir + "/in.rgb", px).unwrap()
+    write_bytes(dir + "/p3.icc", display_p3().to_bytes().unwrap()).unwrap()
+    write_bytes(dir + "/srgb.icc", web().to_bytes().unwrap()).unwrap()
+
+    must_run(magick, ["-size", "64x64", "-depth", "8", "rgb:" + dir + "/in.rgb", "-intent", "Relative",
+        "-profile", dir + "/p3.icc", "-profile", dir + "/srgb.icc", "-depth", "8", "rgb:" + dir + "/out.rgb"])
+
+    val off = worst(read_bytes(dir + "/out.rgb").unwrap(), ours)
+
+    assert(off <= 1, f"ImageMagick is $off%d away")
+end magick_agrees
+
+// An uncompressed RGB TIFF with a profile in it.
+private tiff(px: []const u8, w: u32, h: u32, icc: []const u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    put_tag(&out, "MM")
+    out.push(0)
+    out.push(42)
+    put32(&out, 8)
+
+    // Ten entries of twelve bytes, then what they point at.
+    val after = 8u32 + 2 + 10 * 12 + 4
+    val strip = after + 6
+    val profile = strip + u32(px.len)
+
+    out.push(0)
+    out.push(10)
+
+    for (tag, kind, count, value) in [(256u32, 4u32, 1u32, w), (257, 4, 1, h), (258, 3, 3, after),
+            (259, 3, 1, 1 << 16), (262, 3, 1, 2 << 16), (273, 4, 1, strip), (277, 3, 1, 3 << 16),
+            (278, 4, 1, h), (279, 4, 1, u32(px.len)), (34675, 7, u32(icc.len), profile)]
+        put32(&out, (tag << 16) | kind)
+        put32(&out, count)
+        put32(&out, value)
+
+    put32(&out, 0)
+
+    for _ in 0..<3
+        out.push(0)
+        out.push(8)
+
+    for b in px
+        out.push(b)
+    for b in icc
+        out.push(b)
+
+    out
+end tiff
+
+private little_endian(data: []const u8, at: usize) -> usize =
+    usize(data[at]) | (usize(data[at + 1]) << 8) | (usize(data[at + 2]) << 16) | (usize(data[at + 3]) << 24)
+
+@test("macOS's own colour engine reads the profile written here and converts to the same pixels")
+sips_agrees()
+    val sips = command("sips")
+    val target = "/System/Library/ColorSync/Profiles/sRGB Profile.icc"
+
+    if !exists(target) then skip("macOS's sRGB profile is not on this machine")
+
+    val dir = make_temp_dir("sysl-lcms2").unwrap()
+
+    defer cleared(dir)
+
+    val px = noise(64 * 64 * 3)
+    var ours: []u8 = [0; px.len]
+
+    transform(display_p3(), Rgb8, web(), Rgb8).unwrap().apply(px, ours).unwrap()
+
+    write_bytes(dir + "/in.tiff", tiff(px, 64, 64, display_p3().to_bytes().unwrap()).view()).unwrap()
+    must_run(sips, ["-s", "format", "bmp", "-m", target, dir + "/in.tiff", "--out", dir + "/out.bmp"])
+
+    val bmp = read_bytes(dir + "/out.bmp").unwrap()
+    val start = little_endian(bmp, 10)
+
+    // A negative height is rows from the top down.
+    val upright = bmp[25] >= 128
+    val step = usize(bmp[28]) / 8
+
+    assert_eq(little_endian(bmp, 18), 64)
+    assert(step == 3 || step == 4, "the BMP is not 24 or 32 bits")
+
+    var most = 0
+    var changed = 0
+
+    for y in 0..<64usize
+        for x in 0..<64usize
+            for k in 0..<3
+                // Blue first.
+                val row = if upright then y else 63 - y
+                val theirs = int(bmp[start + (row * 64 + x) * step + 2 - k])
+                val at = (y * 64 + x) * 3 + k
+
+                most = most.max((theirs - int(ours[at])).abs())
+                changed = changed.max((theirs - int(px[at])).abs())
+
+    assert(changed > 20, "sips converted nothing")
+    assert(most <= 2, f"macOS is $most%d away")
+end sips_agrees

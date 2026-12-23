@@ -1,0 +1,43 @@
+// Colour management for sysl — ICC profiles and conversions between them, over the installed
+// Little CMS.
+//
+// This is the block a consumer writes to reach this package:
+//
+//     dependencies {
+//       lcms2 { git = "github.com/sysl-lang/lcms2", version = "0.1.0" }
+//     }
+//
+// The coordinate is identity rather than a URL, so it carries no `https://`, and the version is the
+// tag `v0.1.0` on this repository.
+//
+// **Little CMS 2.14 or later has to be installed, and so do its headers.** Nothing is vendored: every platform
+// packages it, and its fixes for damaged profiles arrive with the platform's updates.
+//
+//     brew install little-cms2       # macOS — the formula a consumer's own formula must depend_on
+//     sudo apt install liblcms2-dev  # Debian, Ubuntu
+//     sudo pacman -S lcms2           # Arch
+//
+// **The build needs no flags**, because Little CMS installs `lcms2.pc` beside itself and the
+// `pkg_config` requirement below asks the machine where it is.
+
+package {
+  name    = "lcms2"
+  version = "0.1.0"
+
+  // The compiler this was written against and the only one it is known to build with. Lower it when
+  // somebody builds this with an older one — a floor is meant to be a fact rather than a guess.
+  sysl = "0.22.0"
+}
+
+// **`heap`**: a profile, a transform and everything between them are Little CMS's own allocations.
+//
+// **No `posix`**: nothing here opens a file or a socket. The suite reaches `sysl.process` and
+// `sysl.fs` to check against other programs, which costs a consumer nothing — a `@tests` file's
+// needs are not the package's.
+requires {
+  heap = true
+
+  pkg_config {
+    lcms2 = "Little CMS 2.14 or later — `brew install little-cms2` on macOS, Debian's liblcms2-dev, Arch's lcms2"
+  }
+}

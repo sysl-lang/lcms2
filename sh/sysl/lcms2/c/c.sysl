@@ -1,0 +1,240 @@
+// Little CMS as C declares it: contexts, profiles, tone curves and transforms.
+//
+// **Nothing is vendored.** Little CMS is a system library, and `sysl.hocon` asks `pkg-config` where
+// it is.
+//
+// Nothing here is meant to be called by a program. The module above turns these into `Profile`,
+// `Transform` and an `Error` with sentences, and it is what checks a slice's length against the
+// pixels the library will assume it has.
+//
+// ## Contexts
+//
+// Every function here that can fail takes a context or works on something made in one. The library's
+// variants without a context report through one handler shared by the whole process, so none of them
+// is declared.
+
+module sh.sysl.lcms2.c
+
+@include("lcms2.h")
+
+// `cmsContext`: one set of settings, among them where error messages go.
+opaque struct Context
+
+// `cmsHPROFILE`, a `void *` in C. Named apart so that a profile cannot be handed over as a transform.
+opaque struct Profile
+
+// `cmsHTRANSFORM`, the same.
+opaque struct Transform
+
+// `cmsToneCurve`.
+opaque struct ToneCurve
+
+// `cmsMLU`: one text in any number of languages.
+opaque struct Mlu
+
+// `cmsCIExyY`: a chromaticity and a luminance.
+struct CIExyY
+    x: f64
+    y: f64
+    luminance: f64
+
+// `cmsCIExyYTRIPLE`.
+struct CIExyYTriple
+    red: CIExyY
+    green: CIExyY
+    blue: CIExyY
+
+// `cmsCIELab`.
+struct CIELab
+    lightness: f64
+    a: f64
+    b: f64
+
+// ## Contexts and messages
+
+// The version of the library in use: 2200 is 2.20.
+extern "cmsGetEncodedCMMversion" get_encoded_cmm_version() -> int
+
+// `plugin` is null here always. `user_data` is handed back by `get_context_user_data`.
+extern "cmsCreateContext" create_context(plugin: *u8, user_data: *u8) -> *Context
+
+// The context must outlive everything made in it.
+extern "cmsDeleteContext" delete_context(context: *Context)
+
+extern "cmsGetContextUserData" get_context_user_data(context: *Context) -> *u8
+
+// `handler` is given the context, one of the library's error numbers and a NUL-terminated message
+// good for the length of the call.
+extern "cmsSetLogErrorHandlerTHR" set_log_error_handler(context: *Context,
+        handler: *extern(*Context, u32, *const u8) -> unit)
+
+// ## Opening, closing and writing profiles
+
+// **The bytes are copied**, so they need not outlive the call. Null for bytes that are not a profile.
+extern "cmsOpenProfileFromMemTHR" open_profile_from_mem(context: *Context, data: *const u8,
+                                                        size: u32) -> *Profile
+
+extern "cmsCloseProfile" close_profile(profile: *Profile) -> int
+
+// With a null `data`, writes the size needed to `size`. Otherwise writes the profile into `data`,
+// which is `size` bytes long.
+extern "cmsSaveProfileToMem" save_profile_to_mem(profile: *Profile, data: *u8, size: *u32) -> int
+
+// ## Making profiles
+
+extern "cmsCreate_sRGBProfileTHR" create_srgb_profile(context: *Context) -> *Profile
+
+// `curves` is three of them, for red, green and blue. They are copied.
+extern "cmsCreateRGBProfileTHR" create_rgb_profile(context: *Context, white: *const CIExyY,
+                                                   primaries: *const CIExyYTriple,
+                                                   curves: *const *ToneCurve) -> *Profile
+
+extern "cmsCreateGrayProfileTHR" create_gray_profile(context: *Context, white: *const CIExyY,
+                                                     curve: *const ToneCurve) -> *Profile
+
+// CIE Lab as a profile. A null `white` is D50.
+extern "cmsCreateLab4ProfileTHR" create_lab4_profile(context: *Context,
+                                                     white: *const CIExyY) -> *Profile
+
+// ## Tone curves
+
+extern "cmsBuildGamma" build_gamma(context: *Context, gamma: f64) -> *ToneCurve
+
+// One of the library's numbered formulas. `parameters` is as many as the formula takes, five for 4.
+extern "cmsBuildParametricToneCurve" build_parametric_tone_curve(context: *Context, kind: i32,
+                                                                 parameters: *const f64) -> *ToneCurve
+
+extern "cmsBuildTabulatedToneCurve16" build_tabulated_tone_curve16(context: *Context, entries: u32,
+                                                                   values: *const u16) -> *ToneCurve
+
+extern "cmsFreeToneCurve" free_tone_curve(curve: *ToneCurve)
+
+// ## What a profile says
+
+// Four ASCII characters, the first in the top byte.
+extern "cmsGetColorSpace" get_color_space(profile: *Profile) -> u32
+
+extern "cmsGetDeviceClass" get_device_class(profile: *Profile) -> u32
+
+// The major version in the top byte, then the minor and the bugfix versions in four bits each.
+extern "cmsGetEncodedICCversion" get_encoded_icc_version(profile: *Profile) -> u32
+
+// How many channels a colour space has.
+extern "cmsChannelsOf" channels_of(space: u32) -> u32
+
+// The pixel format of the profile's own colour space at this many bytes a channel.
+extern "cmsFormatterForColorspaceOfProfile" formatter_for_colorspace_of_profile(profile: *Profile,
+        bytes: u32, is_float: int) -> u32
+
+// One of the profile's texts, in the language asked for or in whatever language it has.
+//
+// `buffer` is `wchar_t`, four bytes on every platform sysl builds for, and is followed by a zero.
+// `size` is in bytes. With a null `buffer`, answers the size needed; 0 where there is no such text.
+extern "cmsGetProfileInfo" get_profile_info(profile: *Profile, info: int, language: *const u8,
+                                            country: *const u8, buffer: *u32, size: u32) -> u32
+
+extern "cmsMLUalloc" mlu_alloc(context: *Context, items: u32) -> *Mlu
+
+extern "cmsMLUfree" mlu_free(mlu: *Mlu)
+
+// `text` is `wchar_t` and ends at a zero. `language` and `country` are two letters and a zero each.
+extern "cmsMLUsetWide" mlu_set_wide(mlu: *Mlu, language: *const u8, country: *const u8,
+                                    text: *const u32) -> int
+
+// `data` is whatever C type the tag holds, and is copied.
+extern "cmsWriteTag" write_tag(profile: *Profile, tag: u32, data: *const u8) -> int
+
+// ## Transforms
+
+// Null where the profiles cannot be joined or do not have the colour spaces of the two formats.
+extern "cmsCreateTransformTHR" create_transform(context: *Context, input: *Profile,
+                                                input_format: u32, output: *Profile,
+                                                output_format: u32, intent: u32,
+                                                flags: u32) -> *Transform
+
+extern "cmsDeleteTransform" delete_transform(transform: *Transform)
+
+// `size` is in pixels.
+extern "cmsDoTransform" do_transform(transform: *Transform, input: *const u8, output: *u8, size: u32)
+
+// ## The numbers, asked for rather than transcribed
+
+// Pixel formats. A 16-bit channel is in the machine's own byte order.
+c const
+    TYPE_GRAY_8:  u32 = "TYPE_GRAY_8"
+    TYPE_RGB_8:   u32 = "TYPE_RGB_8"
+    TYPE_RGBA_8:  u32 = "TYPE_RGBA_8"
+    TYPE_CMYK_8:  u32 = "TYPE_CMYK_8"
+    TYPE_GRAY_16: u32 = "TYPE_GRAY_16"
+    TYPE_RGB_16:  u32 = "TYPE_RGB_16"
+    TYPE_RGBA_16: u32 = "TYPE_RGBA_16"
+    TYPE_CMYK_16: u32 = "TYPE_CMYK_16"
+    TYPE_LAB_DBL: u32 = "TYPE_Lab_DBL"
+
+c const
+    INTENT_PERCEPTUAL:            u32 = "INTENT_PERCEPTUAL"
+    INTENT_RELATIVE_COLORIMETRIC: u32 = "INTENT_RELATIVE_COLORIMETRIC"
+    INTENT_SATURATION:            u32 = "INTENT_SATURATION"
+    INTENT_ABSOLUTE_COLORIMETRIC: u32 = "INTENT_ABSOLUTE_COLORIMETRIC"
+
+    FLAGS_NOCACHE:                u32 = "cmsFLAGS_NOCACHE"
+    FLAGS_NOOPTIMIZE:             u32 = "cmsFLAGS_NOOPTIMIZE"
+    FLAGS_BLACKPOINTCOMPENSATION: u32 = "cmsFLAGS_BLACKPOINTCOMPENSATION"
+    FLAGS_COPY_ALPHA:             u32 = "cmsFLAGS_COPY_ALPHA"
+
+c const
+    SIG_GRAY_DATA: u32 = "cmsSigGrayData"
+    SIG_RGB_DATA:  u32 = "cmsSigRgbData"
+    SIG_CMYK_DATA: u32 = "cmsSigCmykData"
+    SIG_LAB_DATA:  u32 = "cmsSigLabData"
+    SIG_XYZ_DATA:  u32 = "cmsSigXYZData"
+
+    SIG_INPUT_CLASS:       u32 = "cmsSigInputClass"
+    SIG_DISPLAY_CLASS:     u32 = "cmsSigDisplayClass"
+    SIG_OUTPUT_CLASS:      u32 = "cmsSigOutputClass"
+    SIG_LINK_CLASS:        u32 = "cmsSigLinkClass"
+    SIG_ABSTRACT_CLASS:    u32 = "cmsSigAbstractClass"
+    SIG_COLOR_SPACE_CLASS: u32 = "cmsSigColorSpaceClass"
+    SIG_NAMED_COLOR_CLASS: u32 = "cmsSigNamedColorClass"
+
+    SIG_PROFILE_DESCRIPTION_TAG: u32 = "cmsSigProfileDescriptionTag"
+
+    INFO_DESCRIPTION: int = "cmsInfoDescription"
+
+    MAGIC_NUMBER: u32 = "cmsMagicNumber"
+
+// 2.14 is the oldest version whose texts are one character to a `wchar_t`.
+c const
+    HEADER_VERSION: int = "LCMS_VERSION"
+
+@assert(HEADER_VERSION >= 2140, "Little CMS 2.14 or later is needed")
+
+// ## The layout, checked
+//
+// The header's own sizes and offsets, and the assertion that the structs above agree with them.
+c const
+    SIZEOF_XYY:        usize = "sizeof(cmsCIExyY)"
+    XYY_Y:             usize = "offsetof(cmsCIExyY, y)"
+    XYY_LUMINANCE:     usize = "offsetof(cmsCIExyY, Y)"
+    SIZEOF_XYY_TRIPLE: usize = "sizeof(cmsCIExyYTRIPLE)"
+    TRIPLE_GREEN:      usize = "offsetof(cmsCIExyYTRIPLE, Green)"
+    TRIPLE_BLUE:       usize = "offsetof(cmsCIExyYTRIPLE, Blue)"
+    SIZEOF_LAB:        usize = "sizeof(cmsCIELab)"
+    LAB_A:             usize = "offsetof(cmsCIELab, a)"
+    LAB_B:             usize = "offsetof(cmsCIELab, b)"
+    SIZEOF_WCHAR:      usize = "sizeof(wchar_t)"
+    HEADER_SIZE_AT:    usize = "offsetof(cmsICCHeader, size)"
+    HEADER_DATE_AT:    usize = "offsetof(cmsICCHeader, date)"
+    HEADER_MAGIC_AT:   usize = "offsetof(cmsICCHeader, magic)"
+    SIZEOF_HEADER:     usize = "sizeof(cmsICCHeader)"
+
+@assert(sizeof(CIExyY) == SIZEOF_XYY, "cmsCIExyY is not the size this package expects")
+@assert(offsetof(CIExyY, y) == XYY_Y, "cmsCIExyY.y is not where this package expects it")
+@assert(offsetof(CIExyY, luminance) == XYY_LUMINANCE, "cmsCIExyY.Y is not where this package expects it")
+@assert(sizeof(CIExyYTriple) == SIZEOF_XYY_TRIPLE, "cmsCIExyYTRIPLE is not the size this package expects")
+@assert(offsetof(CIExyYTriple, green) == TRIPLE_GREEN, "cmsCIExyYTRIPLE.Green is not where this package expects it")
+@assert(offsetof(CIExyYTriple, blue) == TRIPLE_BLUE, "cmsCIExyYTRIPLE.Blue is not where this package expects it")
+@assert(sizeof(CIELab) == SIZEOF_LAB, "cmsCIELab is not the size this package expects")
+@assert(offsetof(CIELab, a) == LAB_A, "cmsCIELab.a is not where this package expects it")
+@assert(offsetof(CIELab, b) == LAB_B, "cmsCIELab.b is not where this package expects it")
+@assert(SIZEOF_WCHAR == sizeof(u32), "wchar_t is not the size this package expects")

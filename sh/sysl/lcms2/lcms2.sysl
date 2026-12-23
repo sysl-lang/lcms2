@@ -1,0 +1,944 @@
+// Colour management for sysl — ICC profiles, and pixels converted from one to another, over the
+// Little CMS the platform ships.
+//
+// **An ICC profile says what an image's numbers mean.** The same three bytes are one red in sRGB and
+// a stronger one in Display P3, which is what phones photograph in. A program that copies pixels out
+// of such a file and leaves the profile behind changes every colour in it; converting the pixels to
+// sRGB first is what keeps them.
+//
+//     import sh.sysl.lcms2.*
+//
+//     val embedded = open(icc)?                          // the profile an image carried
+//     val web      = srgb()?
+//
+//     if !embedded.same_as(web)?                         // an sRGB image needs nothing done to it
+//         transform(embedded, Rgb8, web, Rgb8)?.apply_in_place(pixels)?
+//
+// ## Who owns what
+//
+// `Profile` and `Transform` are handles that release Little CMS's storage when the last reference
+// goes. There is no `close`, so there is no using one after closing it. `open` copies the bytes it
+// is given, and a `Transform` does not need its two profiles afterwards.
+//
+// ## Errors
+//
+// **Every handle has a Little CMS context of its own**, and with it its own record of what the
+// library complained about. Nothing here installs the handler the whole process shares, so two parts
+// of a program using Little CMS never see each other's messages.
+
+module sh.sysl.lcms2
+
+import sh.sysl.lcms2.c
+import sysl.buf.{Buf, buf}
+import sysl.slices.{as_ptr, as_mut_ptr}
+import sysl.raw.ptr_cast
+import sysl.text.{from_utf8_lossy, join, str_builder, char_from_u32}
+
+// Why something did not happen. **`detail` is Little CMS's own message**, or several of them in the
+// order they came.
+enum Error
+    // The bytes are not an ICC profile: they do not have its signature.
+    NotProfile
+
+    // The profile says it is `declared` bytes long and only `given` were handed over.
+    Truncated(declared: usize, given: usize)
+
+    // An ICC profile, and Little CMS cannot make sense of it.
+    Corrupt(detail: string)
+
+    // The profile describes `space`, and pixels laid out as `layout` are not in it.
+    Mismatch(space: Space, layout: Layout)
+
+    // A profile of this class does not describe pixels. See `Class`.
+    Unsuited(class: Class)
+
+    // Both profiles are sound and Little CMS cannot convert between them — a printer profile that
+    // only goes one way, for one.
+    NoConversion(detail: string)
+
+    // A slice that ends partway through a pixel: `samples` is not a multiple of `channels`.
+    PartialPixel(samples: usize, channels: usize)
+
+    // The destination has to hold exactly as many pixels as the source, which is `needed` samples.
+    Length(needed: usize, given: usize)
+
+    // The slice's samples are not the size `layout` has, eight bits for sixteen or the reverse.
+    Depth(layout: Layout)
+
+    // An in-place conversion between two layouts, which only works from a layout to itself.
+    Layouts(source: Layout, destination: Layout)
+
+    // The source and destination share storage without being the same pixels.
+    Overlap
+
+    // A number a profile cannot be made from.
+    Setting(what: string)
+
+    // Little CMS could not allocate.
+    NoMemory
+
+    // Any other failure Little CMS reports.
+    Failed(detail: string)
+
+    // What went wrong, as a sentence.
+    message(self) -> string = self match
+        NotProfile -> "the bytes are not an ICC profile"
+        Truncated(declared, given) ->
+            f"the ICC profile is cut short — it says it is $declared%d bytes and there are $given%d"
+        Corrupt(detail) -> f"the ICC profile is damaged — $detail"
+        Mismatch(space, layout) -> f"the profile describes $space colours, and $layout pixels are not in it"
+        Unsuited(class) -> f"a $class profile does not say what an image's pixels mean"
+        NoConversion(detail) -> f"there is no conversion between these profiles — $detail"
+        PartialPixel(samples, channels) ->
+            f"$samples%d samples do not make whole pixels of $channels%d channels"
+        Length(needed, given) ->
+            f"the destination holds $given%d samples and the converted pixels are $needed%d"
+        Depth(layout) -> f"$layout pixels are ${layout.bits()}%d bits a channel, and this slice's are not"
+        Layouts(source, destination) ->
+            f"pixels cannot be converted in place from $source to $destination"
+        Overlap -> "the source and the destination overlap without being the same pixels"
+        Setting(what) -> f"no profile can be made from this — $what"
+        NoMemory -> "Little CMS could not allocate"
+        Failed(detail) -> f"Little CMS failed — $detail"
+end Error
+
+impl Display for Error
+    display(self, out: *Writer, fmt: FormatSpec) = display_str(self.message(), out, fmt)
+
+// How pixels are laid out: the channels in order, packed, with no padding between rows.
+//
+// **Sixteen-bit samples are in the machine's own byte order**, as a `[]u16` is.
+//
+// **Alpha is not premultiplied.** Colours that have been multiplied by their alpha have to be
+// divided by it again before they are converted.
+//
+// **In CMYK the largest value is full ink.** A CMYK JPEG written by Photoshop stores the opposite,
+// and its samples have to be inverted first.
+enum Layout
+    Gray8
+    Rgb8
+    Rgba8
+    Cmyk8
+    Gray16
+    Rgb16
+    Rgba16
+    Cmyk16
+
+    // Samples to a pixel.
+    channels(self) -> usize = self match
+        Gray8 | Gray16 -> 1
+        Rgb8 | Rgb16 -> 3
+        Rgba8 | Rgba16 | Cmyk8 | Cmyk16 -> 4
+
+    // Bits to a sample, 8 or 16.
+    bits(self) -> int = self match
+        Gray8 | Rgb8 | Rgba8 | Cmyk8 -> 8
+        Gray16 | Rgb16 | Rgba16 | Cmyk16 -> 16
+
+    has_alpha(self) -> bool = self == Rgba8 || self == Rgba16
+
+    // The colour space its pixels are in.
+    space(self) -> Space = self match
+        Gray8 | Gray16 -> Gray
+        Rgb8 | Rgb16 | Rgba8 | Rgba16 -> Rgb
+        Cmyk8 | Cmyk16 -> Cmyk
+
+    private format(self) -> u32 = self match
+        Gray8 -> c.TYPE_GRAY_8
+        Rgb8 -> c.TYPE_RGB_8
+        Rgba8 -> c.TYPE_RGBA_8
+        Cmyk8 -> c.TYPE_CMYK_8
+        Gray16 -> c.TYPE_GRAY_16
+        Rgb16 -> c.TYPE_RGB_16
+        Rgba16 -> c.TYPE_RGBA_16
+        Cmyk16 -> c.TYPE_CMYK_16
+
+    private name(self) -> string = self match
+        Gray8 -> "8-bit gray"
+        Rgb8 -> "8-bit RGB"
+        Rgba8 -> "8-bit RGBA"
+        Cmyk8 -> "8-bit CMYK"
+        Gray16 -> "16-bit gray"
+        Rgb16 -> "16-bit RGB"
+        Rgba16 -> "16-bit RGBA"
+        Cmyk16 -> "16-bit CMYK"
+end Layout
+
+impl Display for Layout
+    display(self, out: *Writer, fmt: FormatSpec) = display_str(self.name(), out, fmt)
+
+// The four characters of an ICC signature.
+private signature(code: u32) -> string
+    var out = str_builder()
+
+    for shift in [24u32, 16, 8, 0]
+        val b = (code >> shift) & 0xFF
+
+        out.push_char(if b >= 0x20 && b < 0x7F then char(b) else '?')
+
+    out.finish()
+end signature
+
+// The colour space a profile describes.
+enum Space
+    Gray
+    Rgb
+    Cmyk
+    Lab
+    Xyz
+
+    // Any of the others, as the profile's own four-character code.
+    OtherSpace(code: u32)
+
+    private name(self) -> string = self match
+        Gray -> "gray"
+        Rgb -> "RGB"
+        Cmyk -> "CMYK"
+        Lab -> "Lab"
+        Xyz -> "XYZ"
+        OtherSpace(code) -> f"'${signature(code)}'"
+end Space
+
+impl Display for Space
+    display(self, out: *Writer, fmt: FormatSpec) = display_str(self.name(), out, fmt)
+
+// Written out because a variant carries a code, and the codes are what tell two of those apart.
+impl Eq for Space
+    eq(self, other: Space) -> bool = self.name() == other.name()
+
+private space_of(code: u32) -> Space =
+    if code == c.SIG_GRAY_DATA then Gray
+    elif code == c.SIG_RGB_DATA then Rgb
+    elif code == c.SIG_CMYK_DATA then Cmyk
+    elif code == c.SIG_LAB_DATA then Lab
+    elif code == c.SIG_XYZ_DATA then Xyz
+    else OtherSpace(code)
+
+// What a profile is for. The first four say what pixels mean, and any of them may be converted from;
+// the last three are recipes, and `transform` refuses them.
+enum Class
+    // A camera or a scanner.
+    InputDevice
+
+    // A screen. Working spaces such as sRGB and Display P3 are of this class.
+    DisplayDevice
+
+    // A printer.
+    OutputDevice
+
+    // A colour space no device has.
+    ColorSpace
+
+    // One fixed conversion between two devices.
+    DeviceLink
+
+    // An effect applied between two profiles.
+    Abstract
+
+    // A list of inks by name.
+    NamedColor
+
+    private name(self) -> string = self match
+        InputDevice -> "input device"
+        DisplayDevice -> "display"
+        OutputDevice -> "output device"
+        ColorSpace -> "colour space"
+        DeviceLink -> "device link"
+        Abstract -> "abstract"
+        NamedColor -> "named colour"
+
+    private describes_pixels(self) -> bool = self match
+        InputDevice | DisplayDevice | OutputDevice | ColorSpace -> true
+        DeviceLink | Abstract | NamedColor -> false
+end Class
+
+impl Display for Class
+    display(self, out: *Writer, fmt: FormatSpec) = display_str(self.name(), out, fmt)
+
+// The version of the ICC specification a profile follows, 2.x or 4.x for nearly all of them.
+struct Version
+    major: int
+    minor: int
+    bugfix: int
+
+impl Display for Version
+    display(self, out: *Writer, fmt: FormatSpec) =
+        display_str(f"${self.major}%d.${self.minor}%d.${self.bugfix}%d", out, fmt)
+
+// What to do with colours the destination cannot show.
+//
+// **Between two profiles made of primaries and a curve — sRGB, Display P3, Adobe RGB — the first
+// three are the same**, and out-of-range colours are clipped. They differ where a profile holds
+// tables, as a printer's does.
+enum Intent
+    // Moves every colour a little, to keep the relations between them.
+    Perceptual
+
+    // Keeps the colours that fit, relative to each profile's white, and moves the rest to the edge.
+    RelativeColorimetric
+
+    // Keeps colours vivid rather than right. For charts.
+    Saturation
+
+    // Keeps colours as an instrument would measure them, so that white is the source's white.
+    AbsoluteColorimetric
+
+    private code(self) -> u32 = self match
+        Perceptual -> c.INTENT_PERCEPTUAL
+        RelativeColorimetric -> c.INTENT_RELATIVE_COLORIMETRIC
+        Saturation -> c.INTENT_SATURATION
+        AbsoluteColorimetric -> c.INTENT_ABSOLUTE_COLORIMETRIC
+end Intent
+
+// ## Contexts and messages
+
+// What the library complained about in one context, oldest first.
+struct Log
+    private lines: Buf[string]
+
+// A damaged profile can raise a message for every tag in it. The first ones say what is wrong.
+private const MOST_LINES: usize = 4
+
+// Runs inside whichever library call failed. The context's user data is the address of its `Log`,
+// which is a box and does not move.
+private on_message(context: *c.Context, code: u32, text: *const u8)
+    val log: *Log = ptr_cast(c.get_context_user_data(context))
+
+    if log == null || log.lines.len() >= MOST_LINES then return
+
+    var n = 0usize
+
+    while text[n] != 0
+        n += 1
+
+    // A message may quote bytes out of the profile.
+    log.lines.push(from_utf8_lossy(text[0..<n]))
+end on_message
+
+struct Context
+    private raw: *c.Context
+    private log: &Log
+
+    // The messages so far, which are then forgotten. Empty where there were none.
+    private take(self) -> string
+        val said = join(self.log.lines.view(), "; ")
+
+        self.log.lines.clear()
+
+        said
+    end take
+end Context
+
+impl Drop for Context
+    drop(self)
+        c.delete_context(self.raw)
+    end drop
+
+private context() -> Result[&Context, Error]
+    val log: &Log = Log(buf())
+    val raw = c.create_context(null, ptr_cast(&*log))
+
+    if raw == null then return Err(NoMemory)
+
+    c.set_log_error_handler(raw, &on_message)
+
+    Ok(Context(raw, log))
+end context
+
+// Some failures raise no message.
+private or_silence(said: string) -> string = if said.len == 0 then "it gave no reason" else said
+
+// ## Profiles
+
+// An ICC profile, open.
+struct Profile
+    private raw: *c.Profile
+    private context: &Context
+
+    // What it was opened from, and nothing for a profile made here.
+    private read_from: []const u8
+
+    // The colour space of the pixels it describes.
+    space(self) -> Space = space_of(c.get_color_space(self.raw))
+
+    class(self) -> Class
+        val code = c.get_device_class(self.raw)
+
+        // Little CMS opens no profile of any other class.
+        if code == c.SIG_INPUT_CLASS then InputDevice
+        elif code == c.SIG_OUTPUT_CLASS then OutputDevice
+        elif code == c.SIG_COLOR_SPACE_CLASS then ColorSpace
+        elif code == c.SIG_LINK_CLASS then DeviceLink
+        elif code == c.SIG_ABSTRACT_CLASS then Abstract
+        elif code == c.SIG_NAMED_COLOR_CLASS then NamedColor
+        else DisplayDevice
+    end class
+
+    version(self) -> Version
+        val code = c.get_encoded_icc_version(self.raw)
+
+        Version(int(code >> 24), int((code >> 20) & 15), int((code >> 16) & 15))
+
+    // The profile's name for itself, such as `"Display P3"`: in English where it has that, else in
+    // whichever language comes first. Empty where it has none.
+    //
+    // **It is a label, and the profile's author chose it.** `same_as` is what answers whether a
+    // profile is sRGB.
+    description(self) -> string
+        val language = as_ptr(ENGLISH)
+        val country = as_ptr(AMERICA)
+
+        val size = c.get_profile_info(self.raw, c.INFO_DESCRIPTION, language, country, null, 0)
+
+        if size < 8 then return ""
+
+        var wide: []u32 = [0; usize(size) / 4]
+
+        c.get_profile_info(self.raw, c.INFO_DESCRIPTION, language, country, as_mut_ptr(wide), size)
+
+        narrow(wide)
+    end description
+
+    // Whether pixels in this profile and in `other` look the same, so that converting between them
+    // would be work for nothing.
+    //
+    // **It compares colours, and not bytes or names**: there are dozens of sRGB profiles, no two
+    // alike. Several hundred colours are put through both profiles, and the two are the same where no
+    // colour lands more than `tolerance` apart in CIE Lab. A difference of 1 is about the smallest
+    // anybody can see side by side. The sRGB profiles that ship with macOS and with Ghostscript are
+    // within 0.03 of `srgb`, and a plain 2.2 gamma, which is close to sRGB and is not it, is 6 away.
+    //
+    // Colours are compared relative to each profile's own white, as `transform` does by default.
+    // Profiles of two different colour spaces are never the same.
+    same_as(self, other: &Profile, tolerance: f64 = 1.0) -> Result[bool, Error]
+        if self.space() != other.space() then return Ok(false)
+
+        Ok(self.difference(other)? <= tolerance)
+    end same_as
+
+    // The furthest apart that any of the sampled colours lands, in CIE Lab. The two profiles have
+    // the same colour space.
+    private[lcms2] difference(self, other: &Profile) -> Result[f64, Error]
+        val ours = self.sampled()?
+        val theirs = other.sampled()?
+
+        var most = 0.0
+
+        for i in 0..<ours.len
+            val l = ours[i].lightness - theirs[i].lightness
+            val a = ours[i].a - theirs[i].a
+            val b = ours[i].b - theirs[i].b
+            val apart = (l * l + a * a + b * b).sqrt()
+
+            // Written so that a colour that is not a number counts as different.
+            if !(apart <= most) then most = apart
+
+        Ok(most)
+    end difference
+
+    // A grid of the profile's colours, in Lab.
+    private sampled(self) -> Result[[]c.CIELab, Error]
+        if !self.class().describes_pixels() then return Err(Unsuited(self.class()))
+
+        val channels = usize(c.channels_of(c.get_color_space(self.raw)))
+        val points = samples(channels).ok_or(
+            NoConversion(f"${self.space()} profiles are not ones this package can compare"))?
+
+        val made = context()?
+        val lab = c.create_lab4_profile(made.raw, null)
+
+        if lab == null then return Err(NoMemory)
+
+        defer c.close_profile(lab)
+
+        val raw = c.create_transform(made.raw, self.raw,
+            c.formatter_for_colorspace_of_profile(self.raw, 2, 0), lab, c.TYPE_LAB_DBL,
+            c.INTENT_RELATIVE_COLORIMETRIC, c.FLAGS_NOCACHE | c.FLAGS_NOOPTIMIZE)
+
+        if raw == null then return Err(NoConversion(told([made, self.context])))
+
+        defer c.delete_transform(raw)
+
+        val count = points.len / channels
+        var out: []c.CIELab = [c.CIELab(0.0, 0.0, 0.0); count]
+
+        c.do_transform(raw, ptr_cast(as_ptr(points)), ptr_cast(as_mut_ptr(out)), u32(count))
+
+        Ok(out)
+    end sampled
+
+    // The profile as the bytes of an `.icc` file, which is also what an image file embeds.
+    //
+    // **A profile that was opened answers the bytes it was opened from**, without any padding there was
+    // after them.
+    //
+    // **A profile made here is the same bytes every time**: the header wants a creation date, and it
+    // says the start of the year 2000 rather than now, so that a program writing the same image twice
+    // writes the same file.
+    to_bytes(self) -> Result[[]u8, Error]
+        if self.read_from.len > 0 then return Ok(duplicate(self.read_from))
+
+        var size = 0u32
+
+        if c.save_profile_to_mem(self.raw, null, &size) == 0 then return Err(self.fault())
+
+        var out: []u8 = [0; usize(size)]
+
+        if c.save_profile_to_mem(self.raw, as_mut_ptr(out), &size) == 0 then return Err(self.fault())
+
+        // Year, month, day, hour, minute, second, two bytes each, the high one first.
+        val date: [12]u8 = [0x07, 0xD0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]
+
+        for i in 0..<date.len
+            out[c.HEADER_DATE_AT + i] = date[i]
+
+        Ok(out)
+    end to_bytes
+
+    private fault(self) -> Error = Failed(or_silence(self.context.take()))
+end Profile
+
+impl Drop for Profile
+    drop(self)
+        c.close_profile(self.raw)
+    end drop
+
+// What was said in several contexts, together.
+private told(contexts: []const &Context) -> string
+    var lines: Buf[string] = buf()
+
+    for one in contexts
+        val said = one.take()
+
+        if said.len > 0 then lines.push(said)
+
+    or_silence(join(lines.view(), "; "))
+end told
+
+private val ENGLISH: [3]u8 = [u8('e'), u8('n'), 0]
+private val AMERICA: [3]u8 = [u8('U'), u8('S'), 0]
+
+// Text out of `wchar_t`, a character in each, as far as the first zero. What is not a character, such
+// as half of a UTF-16 pair in a damaged profile, is a replacement character.
+private[lcms2] narrow(wide: []const u32) -> string
+    var out = str_builder()
+
+    for code in wide
+        if code == 0 then break
+
+        out.push_char(char_from_u32(code).unwrap_or('\u{FFFD}'))
+
+    out.finish()
+end narrow
+
+// Text into `wchar_t`, with a zero after it. Little CMS writes a question mark for a character it
+// cannot put in 16 bits, so one of those is refused, as is a zero, which would end the text early.
+private widen(text: string) -> Result[Buf[u32], Error]
+    var out: Buf[u32] = buf()
+
+    for ch in text.chars
+        if ch == '\0' || u32(ch) > 0xFFFF then
+            return Err(Setting("a description has characters from U+0001 to U+FFFF"))
+
+        out.push(u32(ch))
+
+    out.push(0)
+
+    Ok(out)
+end widen
+
+private duplicate(bytes: []const u8) -> []u8
+    var out: []u8 = [0; bytes.len]
+
+    for i in 0..<bytes.len
+        out[i] = bytes[i]
+
+    out
+end duplicate
+
+// Every combination of a few values a channel, in 16 bits. The values crowd towards the dark end,
+// where two curves that are nearly the same are furthest apart to the eye. `None` for more channels
+// than four.
+private samples(channels: usize) -> Option[[]u16]
+    var levels: Buf[u16] = buf()
+
+    channels match
+        1 ->
+            for i in 0u32..<256
+                levels.push(u16(i * 257))
+        2 | 3 ->
+            for eight in [0u16, 5, 12, 25, 50, 90, 140, 195, 255]
+                levels.push(eight * 257)
+        4 ->
+            for eight in [0u16, 50, 115, 185, 255]
+                levels.push(eight * 257)
+        _ -> return None
+
+    var count = 1usize
+
+    for _ in 0..<channels
+        count *= levels.len()
+
+    var out: []u16 = [0; count * channels]
+
+    for i in 0..<count
+        var rest = i
+
+        for k in 0..<channels
+            out[i * channels + k] = levels[rest % levels.len()]
+            rest /= levels.len()
+
+    Some(out)
+end samples
+
+private[lcms2] big_endian(data: []const u8, at: usize) -> u32 =
+    (u32(data[at]) << 24) | (u32(data[at + 1]) << 16) | (u32(data[at + 2]) << 8) | u32(data[at + 3])
+
+// Opens a profile from the bytes of an `.icc` file, or from what an image file carried.
+//
+// **The bytes may come from anybody.** One that is cut short is refused here, where Little CMS would
+// open what there is of it. Little CMS reads the rest of a profile only as it is needed, so damage
+// further in shows itself later, as an error from `transform` or `same_as`.
+//
+// Bytes after the length the profile states are ignored: some writers pad.
+open(data: []const u8) -> Result[&Profile, Error]
+    if data.len < c.HEADER_MAGIC_AT + 4 || big_endian(data, c.HEADER_MAGIC_AT) != c.MAGIC_NUMBER then
+        return Err(NotProfile)
+
+    val declared = big_endian(data, c.HEADER_SIZE_AT)
+
+    if usize(declared) > data.len then return Err(Truncated(usize(declared), data.len))
+
+    if usize(declared) < c.SIZEOF_HEADER then
+        return Err(Corrupt(f"it says it is $declared%d bytes, which is less than its header"))
+
+    val made = context()?
+    val raw = c.open_profile_from_mem(made.raw, as_ptr(data), declared)
+
+    if raw == null then return Err(Corrupt(or_silence(made.take())))
+
+    Ok(Profile(raw, made, duplicate(data[0..<usize(declared)])))
+end open
+
+// Little CMS's own sRGB, built from the numbers in the standard.
+srgb() -> Result[&Profile, Error]
+    val made = context()?
+
+    finished(c.create_srgb_profile(made.raw), made, "")
+
+// ## Making a profile
+
+// A colour without its brightness: `x` and `y` of the CIE 1931 diagram.
+struct Chromaticity
+    x: f64
+    y: f64
+
+// The white of daylight, and of sRGB, Display P3 and Adobe RGB.
+val D65 = Chromaticity(0.3127, 0.3290)
+
+// The warmer white of print, and of ProPhoto RGB.
+val D50 = Chromaticity(0.3457, 0.3585)
+
+// The three colours an RGB space mixes the rest from.
+struct Primaries
+    red: Chromaticity
+    green: Chromaticity
+    blue: Chromaticity
+
+// IEC 61966-2-1's, which are also BT.709's.
+val SRGB_PRIMARIES = Primaries(
+    Chromaticity(0.64, 0.33), Chromaticity(0.30, 0.60), Chromaticity(0.15, 0.06))
+
+// SMPTE RP 431-2's. With `D65` and the `Srgb` curve they are Display P3.
+val P3_PRIMARIES = Primaries(
+    Chromaticity(0.680, 0.320), Chromaticity(0.265, 0.690), Chromaticity(0.150, 0.060))
+
+// With `D65` and `Gamma(563.0 / 256.0)` they are Adobe RGB (1998).
+val ADOBE_RGB_PRIMARIES = Primaries(
+    Chromaticity(0.64, 0.33), Chromaticity(0.21, 0.71), Chromaticity(0.15, 0.06))
+
+// How a stored value becomes an amount of light, both from 0 to 1.
+enum Curve
+    // The value to this power, 0.01 to 100. 1 is linear light.
+    Gamma(exponent: f64)
+
+    // The curve of sRGB and of Display P3.
+    Srgb
+
+    // `(a * v + b) ^ g` for a value of `d` or more, and `c * v` below it.
+    Parametric(g: f64, a: f64, b: f64, c: f64, d: f64)
+
+    // The light at evenly spaced values, the first at 0 and the last at 1, where 65535 is all of it.
+    // Two to 65530 entries, and values between them are interpolated.
+    Table(light: []const u16)
+
+    private build(self, context: *c.Context) -> Result[*c.ToneCurve, Error]
+        self match
+            Gamma(exponent) ->
+                if !(exponent >= 0.01 && exponent <= 100.0) then
+                    return Err(Setting("a gamma is between 0.01 and 100"))
+
+                Ok(c.build_gamma(context, exponent))
+            Srgb -> Ok(parametric(context, [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045]))
+            Parametric(g, a, b, linear, d) ->
+                // A profile stores each as a signed 16.16 number.
+                for v in [g, a, b, linear, d]
+                    if !(v.abs() < 32768.0) then
+                        return Err(Setting("a curve's parameters are numbers below 32768"))
+
+                if g <= 0.0 then return Err(Setting("a curve's exponent is above 0"))
+
+                Ok(parametric(context, [g, a, b, linear, d]))
+            Table(light) ->
+                if light.len < 2 || light.len > 65530 then
+                    return Err(Setting("a curve's table has 2 to 65530 entries"))
+
+                Ok(c.build_tabulated_tone_curve16(context, u32(light.len), as_ptr(light)))
+    end build
+end Curve
+
+private parametric(context: *c.Context, parameters: [5]f64) -> *c.ToneCurve
+    var p = parameters
+
+    c.build_parametric_tone_curve(context, 4, &p[0])
+
+private white_point(white: Chromaticity) -> Result[c.CIExyY, Error] =
+    if white.x > 0.0 && white.y >= 0.01 && white.x + white.y <= 1.0 then
+        Ok(c.CIExyY(white.x, white.y, 1.0))
+    else
+        Err(Setting(f"${white.x}, ${white.y} is not a white point"))
+
+// A primary may lie outside the visible colours, and those of some working spaces do.
+private primary(name: string, at: Chromaticity) -> Result[c.CIExyY, Error] =
+    if at.x.abs() <= 2.0 && at.y.abs() <= 2.0 && at.y.abs() >= 0.0001 then
+        Ok(c.CIExyY(at.x, at.y, 1.0))
+    else
+        Err(Setting(f"${at.x}, ${at.y} is not a $name primary"))
+
+// Takes over a profile just made and names it, or says why there is none.
+private finished(raw: *c.Profile, made: &Context, description: string) -> Result[&Profile, Error]
+    if raw == null then return Err(Failed(or_silence(made.take())))
+
+    val profile = Profile(raw, made, [])
+
+    if description.len > 0
+        val text = widen(description)?
+        val mlu = c.mlu_alloc(made.raw, 1)
+
+        if mlu == null then return Err(NoMemory)
+
+        defer c.mlu_free(mlu)
+
+        if c.mlu_set_wide(mlu, as_ptr(ENGLISH), as_ptr(AMERICA), as_ptr(text.view())) == 0 ||
+                c.write_tag(raw, c.SIG_PROFILE_DESCRIPTION_TAG, ptr_cast(mlu)) == 0 then
+            return Err(profile.fault())
+
+    Ok(profile)
+end finished
+
+// An RGB profile: a white point, three primaries, and the curve all three channels follow.
+//
+//     val p3 = rgb_profile(D65, P3_PRIMARIES, Srgb, "Display P3")?
+//
+// `description` is the name it gives itself; without one it is Little CMS's own, "RGB built-in". It
+// may be in any language, and has no emoji: Little CMS cannot write characters above U+FFFF.
+rgb_profile(white: Chromaticity, primaries: Primaries, curve: Curve,
+            description: string = "") -> Result[&Profile, Error]
+    var w = white_point(white)?
+    var p = c.CIExyYTriple(primary("red", primaries.red)?, primary("green", primaries.green)?,
+        primary("blue", primaries.blue)?)
+
+    // Three primaries on one line mix no colours beside it, and nothing can be solved for them.
+    val across = (p.green.x - p.red.x) * (p.blue.y - p.red.y) -
+        (p.blue.x - p.red.x) * (p.green.y - p.red.y)
+
+    if across.abs() < 0.001 then return Err(Setting("the three primaries are on one line"))
+
+    val made = context()?
+    val tone = curve.build(made.raw)?
+
+    if tone == null then return Err(Failed(or_silence(made.take())))
+
+    defer c.free_tone_curve(tone)
+
+    var curves: [3]*c.ToneCurve = [tone, tone, tone]
+
+    finished(c.create_rgb_profile(made.raw, &w, &p, &curves[0]), made, description)
+end rgb_profile
+
+// A grey profile: a white point and a curve. `gray_profile(D65, Srgb)` is the grey that sRGB's three
+// equal channels show.
+gray_profile(white: Chromaticity, curve: Curve, description: string = "") -> Result[&Profile, Error]
+    var w = white_point(white)?
+    val made = context()?
+    val tone = curve.build(made.raw)?
+
+    if tone == null then return Err(Failed(or_silence(made.take())))
+
+    defer c.free_tone_curve(tone)
+
+    finished(c.create_gray_profile(made.raw, &w, tone), made, description)
+end gray_profile
+
+// ## Converting pixels
+
+// A conversion from one profile and layout to another, ready to be used any number of times.
+//
+// Making one costs more than converting a small image, so a program with many images in the same
+// profile keeps it.
+struct Transform
+    private raw: *c.Transform
+
+    // Parts of the conversion were built in the profiles' own contexts, so all three are kept.
+    private contexts: [3]&Context
+
+    source: Layout
+    destination: Layout
+
+    // Converts the pixels of `src` into `dst`, which has to hold exactly as many.
+    //
+    // The samples are bytes for the 8-bit layouts and `u16` for the 16-bit ones, on either side
+    // independently.
+    apply(self, src: []const u8, dst: []u8) -> Result[unit, Error] =
+        self.run(ptr_cast(as_ptr(src)), src.len, 8, ptr_cast(as_mut_ptr(dst)), dst.len, 8)
+
+    apply(self, src: []const u16, dst: []u16) -> Result[unit, Error] =
+        self.run(ptr_cast(as_ptr(src)), src.len, 16, ptr_cast(as_mut_ptr(dst)), dst.len, 16)
+
+    apply(self, src: []const u8, dst: []u16) -> Result[unit, Error] =
+        self.run(ptr_cast(as_ptr(src)), src.len, 8, ptr_cast(as_mut_ptr(dst)), dst.len, 16)
+
+    apply(self, src: []const u16, dst: []u8) -> Result[unit, Error] =
+        self.run(ptr_cast(as_ptr(src)), src.len, 16, ptr_cast(as_mut_ptr(dst)), dst.len, 8)
+
+    // Converts pixels where they are. The two layouts have to be the same one.
+    apply_in_place(self, pixels: []u8) -> Result[unit, Error]
+        if self.source != self.destination then
+            return Err(Layouts(self.source, self.destination))
+
+        self.apply(pixels, pixels)
+
+    apply_in_place(self, pixels: []u16) -> Result[unit, Error]
+        if self.source != self.destination then
+            return Err(Layouts(self.source, self.destination))
+
+        self.apply(pixels, pixels)
+
+    // **Little CMS is never told how long a slice is**, so everything it will assume is checked here.
+    private run(self, src: *const u8, src_len: usize, src_bits: int,
+                dst: *u8, dst_len: usize, dst_bits: int) -> Result[unit, Error]
+        if self.source.bits() != src_bits then return Err(Depth(self.source))
+        if self.destination.bits() != dst_bits then return Err(Depth(self.destination))
+
+        val from = self.source.channels()
+        val to = self.destination.channels()
+
+        if src_len % from != 0 then return Err(PartialPixel(src_len, from))
+
+        val pixels = src_len / from
+
+        if dst_len != pixels * to then return Err(Length(pixels * to, dst_len))
+        if pixels == 0 then return Ok(())
+
+        val src_step = from * usize(src_bits / 8)
+        val dst_step = to * usize(dst_bits / 8)
+
+        // Each pixel is read whole before it is written, so the same pixels in the same layout are
+        // safe. Any other sharing overwrites pixels not yet read.
+        val a = usize(src)
+        val b = usize(dst)
+
+        if a < b + pixels * dst_step && b < a + pixels * src_step &&
+                !(a == b && self.source == self.destination) then
+            return Err(Overlap)
+
+        // The library counts in 32 bits, bytes as well as pixels, so a large image goes in pieces.
+        var done = 0usize
+
+        while done < pixels
+            val n = (pixels - done).min(PIECE)
+
+            c.do_transform(self.raw, ptr_cast(a + done * src_step), ptr_cast(b + done * dst_step), u32(n))
+
+            done += n
+
+        // Little CMS leaves an alpha it has nothing to put in as it was.
+        if self.destination.has_alpha() && !self.source.has_alpha()
+            val alpha = 3 * usize(dst_bits / 8)
+
+            for i in 0..<pixels
+                dst[i * dst_step + alpha] = 255
+
+                if dst_bits == 16 then dst[i * dst_step + alpha + 1] = 255
+
+        Ok(())
+    end run
+end Transform
+
+private[lcms2] const PIECE: usize = 1048576
+
+impl Drop for Transform
+    drop(self)
+        c.delete_transform(self.raw)
+    end drop
+
+// Makes the conversion from `source`'s colours to `destination`'s.
+//
+//     val t = transform(photo, Rgb8, srgb()?, Rgb8)?
+//
+// **Each layout has to be of its profile's colour space**, or the answer is `Mismatch`. The two
+// layouts may otherwise differ: CMYK to RGB, or 16 bits to 8.
+//
+// **Alpha is copied and never converted.** Where only the source has one it is dropped, and where
+// only the destination does it is opaque.
+//
+// `intent` is what happens to colours that do not fit. `black_point` maps the darkest colour of one
+// profile to the darkest of the other, which keeps the shadows of a print from turning grey on a
+// screen. It makes no difference between spaces like sRGB, whose black is black, and
+// `AbsoluteColorimetric` ignores it.
+//
+// **From 8 bits to 8 bits the conversion goes through tables**, which is ten to forty times faster.
+// Between RGB profiles made of primaries and curves the result is within one level of the exact one.
+// Where a profile holds tables of its own, as a CMYK one does, a few samples in a hundred are further
+// off, by as much as 18 levels in the worst case measured. `exact` computes every pixel in full
+// instead.
+//
+// **With 16 bits on either side it is always exact**: Little CMS's tables for a 16-bit source are
+// coarse enough to be wrong by fifteen 8-bit levels in dark, saturated colours.
+transform(source: &Profile, source_layout: Layout, destination: &Profile, destination_layout: Layout,
+          intent: Intent = RelativeColorimetric, black_point: bool = true,
+          exact: bool = false) -> Result[&Transform, Error]
+    fits(source, source_layout)?
+    fits(destination, destination_layout)?
+
+    var flags = 0u32
+
+    if black_point then flags |= c.FLAGS_BLACKPOINTCOMPENSATION
+
+    if exact || source_layout.bits() == 16 || destination_layout.bits() == 16 then
+        flags |= c.FLAGS_NOOPTIMIZE
+
+    // The library refuses to copy where the two sides do not have the same number of alphas.
+    if source_layout.has_alpha() && destination_layout.has_alpha() then flags |= c.FLAGS_COPY_ALPHA
+
+    val made = context()?
+    val raw = c.create_transform(made.raw, source.raw, source_layout.format(), destination.raw,
+        destination_layout.format(), intent.code(), flags)
+
+    if raw == null then return Err(NoConversion(told([source.context, destination.context, made])))
+
+    Ok(Transform(raw, [made, source.context, destination.context], source_layout, destination_layout))
+end transform
+
+private fits(profile: &Profile, layout: Layout) -> Result[unit, Error] =
+    if !profile.class().describes_pixels() then Err(Unsuited(profile.class()))
+    elif profile.space() != layout.space() then Err(Mismatch(profile.space(), layout))
+    else Ok(())
+
+// ## What the library is
+
+// The Little CMS actually linked, as `"2.20"`.
+version() -> string
+    val n = c.get_encoded_cmm_version()
+
+    f"${n / 1000}%d.${n % 1000 / 10}%d"
